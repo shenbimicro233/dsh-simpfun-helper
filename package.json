@@ -1,6 +1,7 @@
 {
   "name": "dsh-simpfun-helper",
   "version": "0.3.3",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {
