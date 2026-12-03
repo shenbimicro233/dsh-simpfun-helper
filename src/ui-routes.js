@@ -1,0 +1,238 @@
+/**
+ * 设置页 tab 的 Host 侧 JSON 端点（connection.fetch 精确路由；设置页 client.js 以
+ * 同源相对路径 /api/simpfun.* 调用，浏览器会话自动携带认证）。
+ * 五条端点：status/login/logout/authstate/auth，全部 buffered JSON；
+ * 异常兜底为固定 500 文案，不落请求体与错误细节，永不含 token/凭据。
+ */
+
+import { authState } from './auth-state.js';
+import { API_TOKEN_KEY, deleteApiToken, deleteSftpRecords } from './credentials.js';
+
+/** 端点路径（/api 前缀带前导斜杠）。 */
+const ENDPOINT_STATUS = '/api/simpfun.status';
+const ENDPOINT_LOGIN = '/api/simpfun.login';
+const ENDPOINT_LOGOUT = '/api/simpfun.logout';
+const ENDPOINT_AUTHSTATE = '/api/simpfun.authstate';
+const ENDPOINT_AUTH = '/api/simpfun.auth';
+
+/** 统一 JSON Response（no-store）。 */
+function jsonResponse(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+}
+
+/** 处理器兜底文案（固定，不含请求体与错误细节）。 */
+const INTERNAL_ERROR_PAYLOAD = { ok: false, error: '服务内部错误' };
+
+/** 注册 UI 端点（传入与 simpfun_login 工具共享的登录桥）；connection.fetch 注册自带生命周期，无需再包 ctx.effect。 */
+export function registerUiRoutes(ctx, config, deps, bridge) {
+  /** 是否有一次 UI 发起的登录进行中（begin 启动到落定之间）。 */
+  let attemptInFlight = false;
+  /** 当前 attempt 的启动时刻（双击防抖与残留判定用）。 */
+  let attemptStartedAt = 0;
+
+  /** 诊断日志（前缀约定；只含状态与原因，不含凭据）。 */
+  function log(text) {
+    console.error('[simpfun-agent] ' + text);
+  }
+
+  /** 撤回残留登录尝试（reject 桥内挂起 prompt + 授权服务 cancel 兜底）；失败忽略，不阻塞新登录。 */
+  function cancelActiveAttempt() {
+    try {
+      const r = bridge.cancel();
+      if (r && typeof r.catch === 'function') r.catch(() => {});
+    } catch {
+      // 桥无挂起/取消失败：忽略
+    }
+    try {
+      if (ctx.authorization && typeof ctx.authorization.cancel === 'function') {
+        ctx.authorization.cancel(API_TOKEN_KEY);
+      }
+    } catch {
+      // 服务撤回失败：忽略（seam 侧 signal/declined 仍会收场）
+    }
+  }
+
+  /** GET status：登录态摘要（永不含 token）。 */
+  async function serveStatus() {
+    const state = await authState(ctx);
+    return {
+      ok: true,
+      state: state.state,
+      username: state.username || null,
+      uid: state.uid || null,
+      statusDetail: state.statusDetail || null,
+      lastCheckedAt: state.lastCheckedAt || null,
+    };
+  }
+
+  /**
+   * POST login：驱动与工具同一授权流（不等待完成）。
+   * 幂等防抖与残留自愈：已登录 → already；2 秒内已启动 → 防抖提示；
+   * 残留尝试先撤回再启动——"点登录"是明确的重启意图，登录入口永不卡死。
+   */
+  async function handleLogin() {
+    const state = await authState(ctx);
+    if (state.state === 'valid') {
+      return { ok: true, already: true };
+    }
+    if (attemptInFlight && Date.now() - attemptStartedAt < 2000) {
+      return {
+        ok: false,
+        code: 'ATTEMPT_IN_PROGRESS',
+        error: '已有登录请求进行中：请在下方表单完成输入，或稍候重试。',
+      };
+    }
+    const hadResidue = attemptInFlight
+      || (typeof bridge.isActive === 'function' && bridge.isActive());
+    if (hadResidue) {
+      cancelActiveAttempt();
+      // 留出旧尝试落定（prompt reject → attempt settled → 槽位释放）的微任务时间。
+      await new Promise((resolve) => { setTimeout(resolve, 120); });
+    }
+    attemptInFlight = true;
+    attemptStartedAt = Date.now();
+    try {
+      bridge.ensureRegistered();
+      // begin 的成败经表单轮询与 status 轮询可见；此处不等待、不回传细节。
+      startBeginAttempt(0);
+      return { ok: true };
+    } catch (err) {
+      attemptInFlight = false;
+      try {
+        bridge.interaction.notify({ message: '登录服务暂不可用，请稍后重试' });
+      } catch {
+        // 通知失败忽略
+      }
+      log('登录入口异常：' + (err && err.message !== undefined ? String(err.message) : String(err)));
+      return { ok: false, error: '登录服务暂不可用，请稍后重试。' };
+    }
+  }
+
+  /** 启动一次 begin（fire-and-forget）：ALREADY_IN_FLIGHT 撤回后自动重试一次；其他失败写进桥通知。 */
+  function startBeginAttempt(retry) {
+    Promise.resolve(
+      ctx.authorization.begin({
+        key: API_TOKEN_KEY,
+        method: 'password',
+        interaction: bridge.interaction,
+      }),
+    ).catch((err) => {
+      const msg = err && err.message !== undefined ? String(err.message) : String(err);
+      if (retry < 1 && /ALREADY_IN_FLIGHT/i.test(msg)) {
+        cancelActiveAttempt();
+        setTimeout(() => { startBeginAttempt(retry + 1); }, 250);
+        return;
+      }
+      try {
+        bridge.interaction.notify({ message: '登录流程启动失败，请重试；若持续出现请重启 DSH' });
+      } catch {
+        // 通知失败忽略
+      }
+      log('登录尝试启动失败：' + msg);
+    }).finally(() => {
+      attemptInFlight = false;
+    });
+  }
+
+  /** POST logout：撤回在途登录尝试后删除凭据记录与 SFTP 缓存记录。 */
+  async function handleLogout() {
+    cancelActiveAttempt();
+    await deleteApiToken(ctx);
+    await deleteSftpRecords(ctx);
+    return { ok: true };
+  }
+
+  /** POST auth：登录表单提交/取消（JSON 体 → 桥内核）。 */
+  async function handleAuth(body) {
+    if (body && body.action === 'cancel') {
+      const result = await bridge.cancel();
+      // 兜底撤回在途 attempt（挂起 prompt 已由 bridge.cancel reject；
+      // 服务侧 cancel 保证非 prompt 阶段的尝试也能收场）。
+      try {
+        if (ctx.authorization && typeof ctx.authorization.cancel === 'function') {
+          ctx.authorization.cancel(API_TOKEN_KEY);
+        }
+      } catch {
+        // 尽力而为
+      }
+      return result;
+    }
+    return bridge.submit({ username: body && body.username, passwd: body && body.passwd });
+  }
+
+  /** 读取 JSON 请求体（buffered 通道上限之外再设自身防御）；空体按 null 处理。 */
+  async function readJsonBody(request) {
+    const raw = await request.text();
+    if (!raw) return null;
+    return JSON.parse(raw);
+  }
+
+  /** 五条端点注册（每条独立兜底 500）。 */
+  const disposers = [
+    ctx.connection.fetch.register({
+      path: ENDPOINT_STATUS,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      async fetch() {
+        try {
+          return jsonResponse(await serveStatus());
+        } catch {
+          return jsonResponse(INTERNAL_ERROR_PAYLOAD, 500);
+        }
+      },
+    }),
+    ctx.connection.fetch.register({
+      path: ENDPOINT_LOGIN,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      async fetch() {
+        try {
+          return jsonResponse(await handleLogin());
+        } catch {
+          return jsonResponse(INTERNAL_ERROR_PAYLOAD, 500);
+        }
+      },
+    }),
+    ctx.connection.fetch.register({
+      path: ENDPOINT_LOGOUT,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      async fetch() {
+        try {
+          return jsonResponse(await handleLogout());
+        } catch {
+          return jsonResponse(INTERNAL_ERROR_PAYLOAD, 500);
+        }
+      },
+    }),
+    ctx.connection.fetch.register({
+      path: ENDPOINT_AUTHSTATE,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      async fetch() {
+        try {
+          return jsonResponse(bridge.getState());
+        } catch {
+          return jsonResponse(INTERNAL_ERROR_PAYLOAD, 500);
+        }
+      },
+    }),
+    ctx.connection.fetch.register({
+      path: ENDPOINT_AUTH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      async fetch(request) {
+        try {
+          return jsonResponse(await handleAuth(await readJsonBody(request)));
+        } catch {
+          return jsonResponse({ ok: false, error: '请求体解析失败' }, 500);
+        }
+      },
+    }),
+  ];
+
+  return disposers;
+}

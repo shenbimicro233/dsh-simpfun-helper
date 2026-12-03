@@ -1,0 +1,11 @@
+node_modules/
+dist/
+test/
+.agents/
+.codegraph/
+.codex/
+.dsh/
+.trellis/
+.tmp/
+AGENTS.md
+.gitattributes

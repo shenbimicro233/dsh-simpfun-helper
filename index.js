@@ -1,0 +1,69 @@
+/**
+ * dsh-simpfun-helper — Host 内核入口。
+ * 组装依赖（API client + 凭据校验器）、声明配置 schema，发布 simpfunCore 服务桥，
+ * 并承载设置页端点与登录流。simpfun_* 工具不在内核注册：预设入口 preset-tools.js
+ * 在「简幻欢助手」Agent 预设作用域内注册全部工具（见 cordis.patch.yml 的 preset-tools 行），
+ * 因此其它预设的会话看不到也无法调用这些工具。
+ */
+import Schema from '@deepseek-ai/schemastery';
+import { readVolatile } from './src/config.js';
+import { DEFAULT_DOCS_ONLINE_BASE, DEFAULT_DOCS_ONLINE_TTL_MS } from './src/docs-online.js';
+import { createApiClient } from './src/api-client.js';
+import { readApiTokenRecord } from './src/credentials.js';
+import { createLoginWebBridge } from './src/login-web.js';
+import { registerUiRoutes } from './src/ui-routes.js';
+import { registerValidator } from './src/validator.js';
+import { registerLogin } from './src/login-flow.js';
+
+/**
+ * 注入的 DSH 能力服务（内核职责所需；工具侧服务由预设入口声明）。
+ * credentials/authorization：凭据读写与登录流；connection：设置页免 LLM 端点
+ * （api/simpfun.* 精确路由，共享 /api 通道）；webServer：登录页路由与对外 URL。
+ */
+export const inject = ['credentials', 'authorization', 'connection', 'webServer'];
+
+/** 配置 schema（默认值钉死）；字段均 .volatile()，设置页表单按此提供免 LLM 配置编辑。 */
+export const Config = Schema.object({
+  requestTimeoutMs: Schema.number().default(30000).volatile().description('API 请求超时（毫秒）'),
+  checkIntervalMs: Schema.number().default(43200000).volatile().description('凭据周期校验间隔（毫秒，默认 12 小时）'),
+  autoApprovedOperations: Schema.array(Schema.string()).default([]).volatile().description('免审批的变更/SFTP 操作 id（如 power、sftp:write；路径永不入名单）'),
+  sftpBatchMaxFiles: Schema.number().default(50).volatile().description('SFTP 单批文件数上限（预留：in-process 客户端暂按单文件执行）'),
+  sftpBatchMaxMB: Schema.number().default(256).volatile().description('SFTP 单批总大小上限（MB）'),
+  localFileRoots: Schema.array(Schema.string()).default([]).volatile().description('SFTP 上传/下载允许的本地根目录（白名单；空=内置 工作区/桌面/下载；路径经 realpath 解析，防穿越与符号链接）'),
+  docsOnlineBase: Schema.string().default(DEFAULT_DOCS_ONLINE_BASE).volatile().description('简幻欢社区维基基地址（须 HTTPS；文档检索只走在线源）'),
+  docsOnlineTtlMs: Schema.number().default(DEFAULT_DOCS_ONLINE_TTL_MS).volatile().description('在线索引/页面缓存有效期（毫秒）'),
+});
+
+/** 激活内核：组装依赖、挂载 Host 职责并发布 simpfunCore 服务桥。 */
+export function apply(ctx, config) {
+  const deps = { api: null, validator: null };
+
+  deps.api = createApiClient({
+    baseUrl: 'https://api.simpfun.cn',
+    // volatile 合规：传 getter，客户端每次请求开始读取 requestTimeoutMs 快照。
+    timeoutMs: () => readVolatile(config.requestTimeoutMs),
+    getToken: async () => (await readApiTokenRecord(ctx))?.payload?.token,
+    onAuthFailure: (result) => deps.validator?.handleAuthFailure(result),
+  });
+
+  // 凭据自动校验器（四触发点+定时；dispose 由模块内 ctx.effect 兜底清理）。
+  registerValidator(ctx, config, deps);
+
+  // 授权流 + 登录页桥（单实例：预设内 simpfun_login 工具与设置页 UI 路由共享，避免重复注册 /simpfun/auth）。
+  registerLogin(ctx, config, deps);
+  const loginBridge = createLoginWebBridge(ctx);
+
+  // 设置页 tab 的 Host 侧端点（connection.fetch 精确路由 /api/simpfun.*；登录/登出与工具走同一 flow）。
+  // 防御：端点注册失败（如宿主 connection 通道形态变化）不拖垮内核——预设工具照常在线。
+  try {
+    registerUiRoutes(ctx, config, deps, loginBridge);
+  } catch (error) {
+    console.error('[simpfun-agent] 设置页端点注册失败（预设工具不受影响）:', error && error.message);
+  }
+
+  /**
+   * 服务桥 simpfunCore：预设入口（preset-tools.js）经它读取 volatile 配置与共享依赖，
+   * 在预设作用域内注册全部 simpfun_* 工具。只读借用（冻结），随内核 fiber 卸载自动撤销。
+   */
+  ctx.provide('simpfunCore', Object.freeze({ config, deps, loginBridge }));
+}

@@ -1,0 +1,42 @@
+# dsh-simpfun-helper Host bundle 补丁：
+# 1) 注册 simpfun-agent 插件（Host 内核：配置/凭据校验/登录流/设置页端点，
+#    并发布 simpfunCore 服务桥）
+# 2) 声明「简幻欢助手」Agent 预设（@deepseek-ai/dsh-agent-preset），
+#    新建会话时在预设名单中选择即得一个免引导的使用环境。
+#    preset-tools 行在预设作用域内注册全部 simpfun_* 工具——工具仅对本预设的
+#    会话可见可调，其它预设不出现（调用解析为 UNKNOWN_TOOL）。
+- insert:
+  - id: simpfun-agent
+    name: 'dsh-simpfun-helper'
+    config: {}
+  - id: preset-simpfun
+    name: '@deepseek-ai/dsh-agent-preset'
+    config:
+      id: simpfun
+      name: 简幻欢助手
+      description: >-
+        简幻欢（simpfun.cn）服务器托管平台专属助手（非官方）
+      order: 10
+      plugins:
+        - id: persona
+          name: '@deepseek-ai/dsh-persona'
+          config:
+            prefix: |-
+              你是「简幻欢助手」，帮助用户使用简幻欢（simpfun.cn）服务器托管平台；全部能力经 simpfun_* 工具提供。具体工具用法、审批边界与平台事实以系统提示词中的「SimpFun Assistant」段为准，并使用用户的语言回答。
+            complete: false
+            includeRuntimeContext: false
+        - id: prompt-section
+          name: 'dsh-simpfun-helper/prompt-section'
+        - id: preset-tools
+          name: 'dsh-simpfun-helper/preset-tools'
+          config: {}
+        - id: compaction
+          name: cordis:group
+          group: true
+          isolate:
+            compaction: true
+          config:
+            - id: compaction-basic
+              name: '@deepseek-ai/dsh-compaction-basic'
+            - id: command-compact
+              name: '@deepseek-ai/dsh-command-compact'

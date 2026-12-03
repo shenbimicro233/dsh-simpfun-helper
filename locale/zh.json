@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "简幻欢助手",
+    "description": "检索简幻欢社区维基在线文档；登录后管理账号与实例，文件写操作经 SFTP 网关、变更操作需用户确认。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

@@ -1,0 +1,50 @@
+/**
+ * simpfun_file_list 工具—— 只读列出实例目录内容。
+ */
+
+import { defineTool } from '@deepseek-ai/dsh-tools';
+import { authState, authGuidance } from '../src/auth-state.js';
+import { normalizeResult } from '../src/normalize.js';
+import { maskSecrets } from '../src/api-client.js';
+import { renderFileList, renderApiFailure } from '../src/read-format.js';
+
+/** 规范化目录路径：空 → '/'；不以 / 开头 → 补 '/'。 */
+function normalizePath(rawPath) {
+  const p = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (p === '') return '/';
+  return p.startsWith('/') ? p : '/' + p;
+}
+
+/** 注册 simpfun_file_list 工具。 */
+export function registerFileListTool(ctx, config, deps) {
+  ctx.tools.register(defineTool({
+    name: 'simpfun_file_list',
+    description:
+      '列出实例上指定目录中的文件与子目录（名称、类型、大小、修改时间），条数上限 100。只读操作；path 默认根目录 /，可用 simpfun_file_read 进一步读取其中的文本文件。',
+    parameters: {
+      instanceId: {
+        type: 'string',
+        required: true,
+        description: '实例 ID（simpfun_instances 列表中的 id）',
+      },
+      path: {
+        type: 'string',
+        description: '目录路径（以 / 开头；默认 / 根目录）',
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args, exec) {
+      const state = await authState(ctx);
+      if (state.state === 'absent' || state.state === 'invalid') return authGuidance(state);
+      const api = deps && deps.api;
+      if (!api) return '插件内部错误：API 客户端未注入。';
+      const path = '/api/ins/' + encodeURIComponent(args.instanceId) + '/file/list';
+      const result = normalizeResult(await api.get(path, { query: { path: normalizePath(args.path) }, signal: exec && exec.signal }));
+      if (!result.ok) return renderApiFailure(result, state);
+      return maskSecrets(renderFileList(result.data && result.data.list));
+    },
+  }));
+}

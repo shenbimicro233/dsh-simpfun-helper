@@ -1,0 +1,56 @@
+{
+  "name": "dsh-simpfun-helper",
+  "version": "0.3.3",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "node scripts/check.js syntax",
+    "typecheck": "node scripts/check.js contracts",
+    "test": "node --test test/actions.test.js test/api-client.test.js test/client.test.js test/credentials.test.js test/docs-online.test.js test/docs-tools.test.js test/login-flow.test.js test/login-web.test.js test/preset-tools.test.js test/read-format.test.js test/sftp-client.test.js test/sftp-gateway.test.js test/tasks.test.js test/terminal.test.js test/ui-routes.test.js test/validate.test.js test/validator.test.js test/volatile.test.js test/system-prompt.test.js test/prompt-section.test.js"
+  },
+  "dependencies": {
+    "ssh2-sftp-client": "13.0.1"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./preset-tools": "./preset-tools.js",
+    "./prompt-section": "./src/prompt-section.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "^0.2.2-rc.5",
+    "@deepseek-ai/dsh-authorization": "^0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "^3.18.1"
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.2.3"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": []
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "preset-tools.js",
+    "cordis.patch.yml",
+    "docs/DETAIL.zh.md",
+    "src/*.js",
+    "tools/*.js",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}
