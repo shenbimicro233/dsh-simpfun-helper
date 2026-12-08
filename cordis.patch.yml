@@ -27,25 +27,13 @@
             includeRuntimeContext: false
         - id: prompt-section
           name: 'dsh-simpfun-helper/prompt-section'
-        - id: simpfun-jobs
-          name: cordis:group
-          group: true
-          isolate:
-            jobs: true
-          config:
-            # 后台任务栈随预设组合提供：job_output/job_list/job_kill 与完成通知
-            # 仅对简幻欢助手预设的会话可见；未选该预设时插件按现状同步降级。
-            # preset-tools 必须与 jobs 同处本隔离组：组内 ctx.get('jobs') 解析到
-            # 预设本地 registry，网关与 job 工具读写同一实例（避免大脑分裂）。
-            # 服务提供方在预设子树内必须位于 isolate 领域，否则与根组合同名
-            # 服务冲突，预设挂载失败（Preset services require isolate realms）。
-            - id: preset-tools
-              name: 'dsh-simpfun-helper/preset-tools'
-              config: {}
-            - id: jobs
-              name: '@deepseek-ai/dsh-jobs-local'
-            - id: tool-jobs
-              name: '@deepseek-ai/dsh-tool-jobs'
+        - id: preset-tools
+          name: 'dsh-simpfun-helper/preset-tools'
+          config: {}
+        # jobs registry 留在宿主层，与前端 dsh-client-ui-jobs 共用；
+        # 只把模型侧 job_output/job_list/job_kill 和控制器挂进本预设工具面。
+        - id: tool-jobs
+          name: '@deepseek-ai/dsh-tool-jobs'
         - id: compaction
           name: cordis:group
           group: true

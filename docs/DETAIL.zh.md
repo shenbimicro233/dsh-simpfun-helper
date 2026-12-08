@@ -19,7 +19,7 @@
 ## 后台任务与断点续传
 
 - `simpfun_sftp` 与 `simpfun_terminal` 的全部操作默认转入 DSH 后台任务执行：工具调用立即返回任务 id，进度与结果经任务输出环送达，完成时自动通知。可用 `job_output` 读取、`job_list` 查看、`job_kill` 取消；传 `background: false` 可改为同步执行。
-- 后台任务能力（`job_output`/`job_list`/`job_kill` 与完成通知）随「简幻欢助手」预设组合提供；未选择该预设的会话不出现这些工具。
+- 后台任务能力（`job_output`/`job_list`/`job_kill` 与完成通知）随「简幻欢助手」预设组合提供；未选择该预设的会话不出现这些工具。jobs registry 保留在宿主层，因此同一任务也会显示在 DSH 前端会话头部的任务列表。
 - 无后台任务服务时自动降级为同步执行并在结果中注明，插件功能不受影响。
 - `simpfun_sftp` 的 `upload`/`download` 支持 `resume: true` 断点续传：下载续写同目录 `.simpsftp.part` 临时文件；上传对远端较小文件续写尾部、等长跳过、远端更大拒绝。续传只按字节偏移进行，不校验远端半截内容与本地前缀一致。
 - `upload`/`download` 可并行发起，同时进行的传输数受配置 `sftpMaxConcurrentTransfers` 限制（默认 2，下限 1），超限任务在后台排队等待；同一目标路径的并发传输冲突不保证。
