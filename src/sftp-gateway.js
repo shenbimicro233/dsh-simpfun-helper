@@ -1,25 +1,37 @@
 /**
- * SFTP 文件通道网关：凭据门（TTL 缓存 + 被拒强制刷新重试）、路径门（防穿越）、
- * 审批门（list/read/stat 免审批；「总是允许」按 sftp:<operation> 粒度，路径永不入名单）、
- * 执行门（in-process ssh2-sftp-client，输出一律脱敏+有界）。
- * 零外泄：SFTP 四元组永不进入返回模型的内容、日志或错误文案。
+ * SFTP 网关：校验输入，读取当前权限，获取实例凭据并执行远程或本地文件操作。
+ * 结果经过脱敏和长度限制；不支持的归档操作返回能力提示。
  */
 
 import { createHash } from 'node:crypto';
-import { readVolatileConfig } from './config.js';
-import { mkdir, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { readVolatile } from './config.js';
+import { join } from 'node:path';
 import { authGuidance, authState } from './auth-state.js';
 import { readSftpRecord, sftpKey, writeSftpRecord } from './credentials.js';
 import { normalizeResult } from './normalize.js';
-import { runSftpOperation } from './sftp-client.js';
-import { assertInstanceId, checkLocalPath, sanitizeApprovalText } from './validate.js';
+import { maskSecrets } from './api-client.js';
+import { runSftpOperation, runSftpBatchUpload } from './sftp-client.js';
+import { assertInstanceId, checkLocalPath, resolveLocalPath, sanitizeApprovalText } from './validate.js';
+import { permissionSourceText, resolveSandboxWritableRoots, resolveSimpfunPermissions } from './permissions.js';
+import { persistOperationGrant } from './permission-preferences.js';
+import { formatBytes } from './read-format.js';
+import {
+  assertTransferQuota,
+  buildUploadPreview,
+  findUnconfirmedEntries,
+  renderBatchQuestion,
+  renderBatchUploadOutcome,
+  verifyPlannedSources,
+} from './sftp-transfer.js';
 
 /** SFTP 凭据缓存 TTL（默认 24 小时）。 */
 export const SFTP_TTL_MS = 24 * 3600 * 1000;
 
 /** simpfun_sftp 支持的操作 id（免审批名单粒度为 sftp:<operation>）。 */
 export const SFTP_OPERATION_IDS = ['list', 'read', 'stat', 'write', 'edit', 'mkdir', 'delete', 'rename', 'chmod', 'upload', 'download', 'archive', 'unarchive'];
+
+/** 可写入持久授权名单的 sftp 操作 id：只读操作无审批门、传输只逐次授权、归档未实现，均不可持久豁免。 */
+export const SFTP_GRANTABLE_OPERATION_IDS = ['sftp:write', 'sftp:edit', 'sftp:mkdir', 'sftp:delete', 'sftp:rename', 'sftp:chmod'];
 
 /** write 的 content 上限（字符）。 */
 const WRITE_CONTENT_MAX_CHARS = 1048576;
@@ -67,31 +79,49 @@ function toQuad(value) {
 }
 
 /** 获取指定实例的 SFTP 凭据（懒获取 + TTL 缓存）；四元组永不进入任何错误文案。 */
-export async function getSftpCredential(ctx, config, deps, instanceId) {
-  const record = await readSftpRecord(ctx, instanceId);
-  const payload = record && record.payload;
-  if (isCompleteQuad(payload) && typeof payload.fetchedAt === 'string') {
-    const age = Date.now() - Date.parse(payload.fetchedAt);
-    if (Number.isFinite(age) && age >= 0 && age < SFTP_TTL_MS) {
-      return { ok: true, ...toQuad(payload), fetchedAt: payload.fetchedAt, fromCache: true };
+export async function getSftpCredential(ctx, config, deps, instanceId, signal) {
+  if (signal?.aborted) {
+    return { ok: false, kind: 'aborted', msg: 'SFTP 凭据获取已取消，操作未执行。' };
+  }
+  let failureStage = '读取本地 SFTP 凭据缓存';
+  try {
+    const record = await readSftpRecord(ctx, instanceId);
+    if (signal?.aborted) return { ok: false, kind: 'aborted', msg: 'SFTP 凭据获取已取消，操作未执行。' };
+    const payload = record && record.payload;
+    if (isCompleteQuad(payload) && typeof payload.fetchedAt === 'string') {
+      const age = Date.now() - Date.parse(payload.fetchedAt);
+      if (Number.isFinite(age) && age >= 0 && age < SFTP_TTL_MS) {
+        return { ok: true, ...toQuad(payload), fetchedAt: payload.fetchedAt, fromCache: true };
+      }
     }
+    failureStage = '请求简幻欢 SFTP 凭据';
+    const raw = await deps.api.get(`/api/ins/${String(instanceId)}/sftp`, signal ? { signal } : undefined);
+    if (signal?.aborted) return { ok: false, kind: 'aborted', msg: 'SFTP 凭据获取已取消，操作未执行。' };
+    const result = normalizeResult(raw);
+    if (!result.ok) {
+      return {
+        ok: false,
+        kind: result.kind,
+        status: result.status,
+        code: result.code,
+        msg: maskSecrets(typeof result.msg === 'string' ? result.msg : String(result.msg ?? '')).slice(0, 500),
+      };
+    }
+    const body = result.data;
+    // 容忍直接四元组形态（信封 data 或顶层均可）。
+    const candidate = (body && typeof body === 'object')
+      ? (isCompleteQuad(body.data) ? body.data : (isCompleteQuad(body) ? body : null))
+      : null;
+    if (!candidate) {
+      return { ok: false, kind: 'shape', status: result.status, msg: '服务端返回的 SFTP 凭据不完整（ip/port/user_name/password 缺失）' };
+    }
+    const quad = toQuad(candidate);
+    failureStage = '保存 SFTP 凭据缓存';
+    const saved = await writeSftpRecord(ctx, instanceId, quad);
+    return { ok: true, ...quad, fetchedAt: saved.payload.fetchedAt, fromCache: false };
+  } catch {
+    return { ok: false, kind: 'credential', msg: `${failureStage}时发生内部错误，操作未执行。` };
   }
-  const raw = await deps.api.get(`/api/ins/${String(instanceId)}/sftp`);
-  const result = normalizeResult(raw);
-  if (!result.ok) {
-    return { ok: false, kind: result.kind, status: result.status, code: result.code, msg: result.msg };
-  }
-  const body = result.data;
-  // 容忍直接四元组形态（信封 data 或顶层均可）。
-  const candidate = (body && typeof body === 'object')
-    ? (isCompleteQuad(body.data) ? body.data : (isCompleteQuad(body) ? body : null))
-    : null;
-  if (!candidate) {
-    return { ok: false, kind: 'shape', status: result.status, msg: '服务端返回的 SFTP 凭据不完整（ip/port/user_name/password 缺失）' };
-  }
-  const quad = toQuad(candidate);
-  const saved = await writeSftpRecord(ctx, instanceId, quad);
-  return { ok: true, ...quad, fetchedAt: saved.payload.fetchedAt, fromCache: false };
 }
 
 /** 规范化远程路径：posix 风格折叠，拒绝 '..' 段与 NUL，空白 → '/'，'~' 前缀整体保留；非法输入返回 null。 */
@@ -148,30 +178,27 @@ export async function askSftpApproval(ctx, question, detail, agent, signal, allo
     ? answer.answers.find((entry) => entry && entry.id === SFTP_APPROVAL_QUESTION_ID)
     : undefined;
   const selected = Array.isArray(item && item.selected) ? item.selected : [];
-  if (selected.includes(ALWAYS_LABEL)) return 'always';
-  if (selected.includes(APPROVE_LABEL)) return 'allow';
+  if (selected.length !== 1) return 'deny';
+  if (selected[0] === ALWAYS_LABEL) return 'always';
+  if (selected[0] === APPROVE_LABEL) return 'allow';
   return 'deny';
 }
 
-/** 「总是允许」→ 把 operationId（如 sftp:write）追加进 autoApprovedOperations（幂等去重）；具体路径永不写入名单。 */
 export async function persistSftpAutoApproval(ctx, operationId) {
-  try {
-    const entries = typeof ctx.configEditor?.entries === 'function' ? ctx.configEditor.entries() : [];
-    const entry = entries.find((candidate) => candidate && candidate.options && candidate.options.id === CONFIG_ENTRY_ID);
-    if (!entry) throw new Error('config entry not found');
-    await ctx.configEditor.edit(entry, (current) => ({
-      ...current,
-      autoApprovedOperations: [...new Set([...((current && current.autoApprovedOperations) || []), operationId])],
-    }));
-    return '';
-  } catch {
-    return '（提示：免审批偏好写入失败，下次同操作仍会再次询问。）';
-  }
+  return persistOperationGrant(ctx, operationId);
 }
 
 /** 按操作组装审批正文（操作中文 + 实例 + 路径；永不含凭据；全部经 sanitizeApprovalText 清洗）。 */
 function summarizeApproval(operation, instanceId, check) {
   const spec = OPERATIONS[operation];
+  if (operation === 'upload' && check.batch) {
+    // 目录批次：清单 + 额度 + 覆盖风险 + 一次性说明要点。
+    return renderBatchQuestion({
+      preview: check.batch,
+      instanceId,
+      outsideRoots: check.outsideRoots === true,
+    });
+  }
   const parts = [sanitizeApprovalText(`${spec.label}：实例 ${instanceId}`, 160)];
   parts.push(`远程路径 ${sanitizeApprovalText(check.remote, 200)}`);
   if (operation === 'rename') parts.push(`新路径 ${sanitizeApprovalText(check.toRemote, 200)}`);
@@ -184,7 +211,17 @@ function summarizeApproval(operation, instanceId, check) {
     parts.push(`替换「${sanitizeApprovalText(oldExcerpt, 80)}」（共 ${check.oldString.length} 字符）→「${sanitizeApprovalText(newExcerpt, 80)}」（共 ${check.newString.length} 字符），${strategy}`);
   }
   if (check.local !== undefined) {
-    parts.push(operation === 'upload' ? `本地文件 ${sanitizeApprovalText(check.local, 200)}` : `本地目标 ${sanitizeApprovalText(check.local, 200)}`);
+    if (operation === 'upload') {
+      const sizeNote = check.sizeBytes !== undefined ? `（约 ${formatBytes(check.sizeBytes)}）` : '';
+      const rootNote = check.outsideRoots === true ? '；该文件不在 localFileRoots 配置目录内（本次一次性授权）' : '';
+      parts.push(`本地文件 ${sanitizeApprovalText(check.local, 200)}${sizeNote}${rootNote}`);
+    } else {
+      const overwrite = check.overwrite;
+      const stateNote = overwrite && overwrite.exists
+        ? `（将覆盖已有文件，当前 ${overwrite.sizeBytes !== undefined ? formatBytes(overwrite.sizeBytes) : '大小未知'}）`
+        : '（目标不存在，将创建新文件）';
+      parts.push(`本地目标 ${sanitizeApprovalText(check.local, 200)}${stateNote}`);
+    }
   }
   if (check.content !== undefined) {
     // write 审批内容摘要：首行预览 + SHA-256 前 12 位，让用户看清实际写入什么。
@@ -199,11 +236,66 @@ function summarizeApproval(operation, instanceId, check) {
   return parts.join('，');
 }
 
-/** 审批 detail 正文（说明三选项语义与免审批粒度）。 */
-function buildApprovalDetail(operation, instanceId) {
+/** 审批 detail 正文：受限传输说明一次性授权语义；其余说明三选项语义与免审批粒度。 */
+function buildApprovalDetail(operation, instanceId, check, isTransfer) {
+  const layerNote = '本确认属于插件的持久授权层；DSH 会话审批策略决定本次能否询问。';
+  if (isTransfer) {
+    const batchNote = check && check.batch ? '整批清单一次批准：传输中取消会停止剩余文件并报告已完成项。' : '';
+    return `即将通过 SFTP 在实例 ${instanceId} 上执行受限文件传输。`
+      + '该确认只授权本次展示的文件与目标：不写入免审批名单；更换文件、实例、远程路径或目标后需重新确认，新会话同样需要重新确认。'
+      + '允许：执行本次传输；拒绝：取消，不建立任何 SFTP 连接。'
+      + '如需长期在固定目录内传输，可在插件设置 localFileRoots 配置常用目录（目录内的传输仍需逐次确认）。'
+      + batchNote
+      + layerNote;
+  }
   return `即将通过 SFTP 在实例 ${instanceId} 上执行 ${operation}（操作类型 id：sftp:${operation}）。`
     + '允许：仅本次执行；总是允许：该操作类型今后免审批（免审批粒度为操作类型，具体路径不写入免审批名单）；'
-    + '拒绝：取消，不建立任何 SFTP 连接。';
+    + '拒绝：取消，不建立任何 SFTP 连接。'
+    + layerNote;
+}
+
+/** 解析受限传输额度配置（volatile 容忍；数值范围由 assertTransferQuota 校验）。 */
+function resolveTransferQuota(config) {
+  let maxFiles;
+  let maxMB;
+  try {
+    maxFiles = readVolatile(config?.sftpBatchMaxFiles);
+    maxMB = readVolatile(config?.sftpBatchMaxMB);
+  } catch {
+    return { ok: false, message: '受限传输额度配置不可读；操作未执行。' };
+  }
+  return { ok: true, maxFiles, maxMB };
+}
+
+/**
+ * 上传执行前核对源文件身份（批准内容 → 实际内容一致性；TOCTOU 防护）：
+ * 批次：变化项剔除出执行清单并记录（清单外新增只报告、绝不传输）；全部变化时远程零写入直接返回。
+ * 单文件：realpath 与字节数必须与批准内容一致，否则拒绝执行。
+ */
+async function verifyUploadBeforeExecution(check) {
+  if (check.batch) {
+    const verified = await verifyPlannedSources(check.batch.files);
+    const unconfirmed = await findUnconfirmedEntries(
+      check.batch.rootAbs,
+      new Set(check.batch.files.map((file) => file.rel)),
+    );
+    if (verified.unchanged.length === 0) {
+      const notes = verified.changed.slice(0, 5).map((entry) => `${entry.rel}：${entry.note}`).join('；');
+      return `批准后源目录内容已全部变化，未传输任何文件（远程零写入）：${notes}`
+        + (unconfirmed.rels.length ? `；清单外新增 ${unconfirmed.rels.length} 项须重新确认` : '')
+        + '。请重新发起批量上传。';
+    }
+    check.executable = verified.unchanged;
+    check.changedSources = verified.changed;
+    check.unconfirmed = unconfirmed;
+    return undefined;
+  }
+  const recheck = await resolveLocalPath(check.local, { mustExist: true });
+  if (!recheck.ok) return '源文件在确认后无法访问或已消失；未执行，请重新发起上传。';
+  if (!sameLocalTarget(recheck.resolved, check.local) || recheck.sizeBytes !== check.sizeBytes) {
+    return '源文件在确认后发生变化（路径或大小与批准内容不一致）；未执行，请重新发起上传。';
+  }
+  return undefined;
 }
 
 /** 按操作校验并规范化参数（审批前完成——绝不先审批后失败）。 */
@@ -276,14 +368,7 @@ async function validateOperationArgs(operation, args) {
       if (typeof args.localPath !== 'string' || args.localPath.trim() === '') {
         return { ok: false, message: 'upload 需要参数 localPath（本地文件路径）' };
       }
-      let sizeMB = 0;
-      try {
-        const info = await stat(args.localPath);
-        sizeMB = info.size / 1048576;
-      } catch {
-        return { ok: false, message: `本地文件不存在：${args.localPath}` };
-      }
-      return { ok: true, remote, local: args.localPath, sizeMB };
+      return { ok: true, remote, local: args.localPath };
     }
     case 'download': {
       if (remote === undefined) return needRemote();
@@ -330,6 +415,8 @@ async function runOperation({ operation, check, credential, exec, clientFactory 
     local: check.local,
     content: check.content,
     sizeMB: check.sizeMB,
+    validateLocalWrite: check.validateLocalWrite,
+    maxBytes: check.maxBytes,
     mode: check.mode,
     oldString: check.oldString,
     newString: check.newString,
@@ -377,20 +464,27 @@ function builtinLocalRoots() {
 
 /** 解析生效的本地白名单根（配置 localFileRoots 非空时完全替换内置默认）。 */
 function resolveLocalRoots(cfg) {
-  const configured = Array.isArray(cfg.localFileRoots) ? cfg.localFileRoots.filter((root) => typeof root === 'string' && root.trim() !== '') : [];
+  const raw = cfg.localFileRoots;
+  if (raw !== undefined && !Array.isArray(raw)) return null;
+  if (Array.isArray(raw) && raw.some((root) => typeof root !== 'string')) return null;
+  const configured = Array.isArray(raw) ? raw.filter((root) => root.trim() !== '') : [];
   return configured.length ? configured : builtinLocalRoots();
 }
 
+function sameLocalTarget(left, right) {
+  const normalize = (value) => {
+    const clean = process.platform === 'win32' && value.startsWith('\\\\?\\') ? value.slice(4) : value;
+    return process.platform === 'win32' ? clean.toLowerCase() : clean;
+  };
+  return typeof left === 'string' && typeof right === 'string' && normalize(left) === normalize(right);
+}
+
 /**
- * 执行一次 simpfun_sftp 调用：参数校验（含本地白名单）→ 登录态预检 → 审批门 →
- * 凭据门 → 执行（连接被拒强制刷新凭据重试一次）→ 渲染。
- * 全流程无子进程；除真实执行路径外不产生网络请求；输出一律脱敏+有界。
+ * 执行一次 simpfun_sftp 调用：先校验请求，再按当前 DSH 会话权限选择直通或受限路径。
+ * 下载在授权和本地可写范围验证完成前不创建目录、不连接 SFTP。
  */
 export async function executeSftp(ctx, config, deps, args, exec = {}) {
-  // volatile 合规：每次操作入口做一次配置快照；快照可跨本次操作内的 await，不跨操作复用。
-  const cfg = readVolatileConfig(config ?? {});
   const operation = args && args.operation;
-  // 实例 id 白名单（纯数字；杜绝 ../ 与命令行元字符进入 URL）。
   const instanceId = assertInstanceId(args ? args.instanceId : undefined);
   if (!instanceId) {
     return 'instanceId 非法：实例 ID（serverid）只能是 1–16 位数字，可先用 simpfun_instances 查看。';
@@ -400,48 +494,173 @@ export async function executeSftp(ctx, config, deps, args, exec = {}) {
     return `不支持的操作类型 ${JSON.stringify(operation) ?? 'undefined'}；可用操作：${SFTP_OPERATION_IDS.join(' / ')}。`;
   }
 
-  // 参数与路径校验（含防穿越；失败零审批零连接）。
+  if (exec?.signal?.aborted) {
+    return 'SFTP 操作已取消（收到中止信号），未获取凭据。';
+  }
   const check = await validateOperationArgs(operation, args ?? {});
   if (!check.ok) return check.message;
-
-  // archive/unarchive 暂不支持：识别 id 但返回明确文案，不走审批、不建连接。
   if (operation === 'archive' || operation === 'unarchive') {
     return '当前版本暂不支持 archive/unarchive（归档需要单独的压缩方案）；可改用 upload/download 逐个传输文件。';
   }
 
-  // 本地路径白名单（upload/download 的 localPath 唯一入口）；
-  // 通过后 check.local 换成解析后的绝对路径——审批所示即实际传给 SFTP 客户端的路径。
   const isLocalTransfer = operation === 'upload' || operation === 'download';
   if (isLocalTransfer) {
-    const localCheck = await checkLocalPath(check.local, resolveLocalRoots(cfg), { mustExist: operation === 'upload' });
+    const localCheck = await resolveLocalPath(check.local, {
+      mustExist: operation === 'upload',
+      rejectDirectory: operation === 'download',
+      allowDirectory: operation === 'upload',
+    });
     if (!localCheck.ok) return localCheck.message;
     check.local = localCheck.resolved;
-    if (operation === 'upload') check.sizeMB = localCheck.sizeMB;
-  }
-  if (operation === 'download') {
-    // 尽力创建本地父目录（本地文件系统准备，无连接、无凭据）。
-    await mkdir(dirname(check.local), { recursive: true }).catch(() => {});
+    check.sizeBytes = localCheck.sizeBytes;
+    check.isDirectory = localCheck.isDirectory === true;
+    if (operation === 'upload' && !check.isDirectory) check.sizeMB = localCheck.sizeMB;
   }
 
-  // 登录态预检（工具层未登录拒绝：absent/invalid 短路）。
   const state = await authState(ctx);
   if (state.state === 'absent' || state.state === 'invalid') return authGuidance(state);
 
-  // 审批门：list/read 免审批；其余按 sftp:<operation> 粒度（路径永不入免审批名单）。
-  // upload/download 例外：永远逐次确认、无「总是允许」，且忽略免审批名单——
-  // 历史残留的 sftp:upload/sftp:download 条目一律视为无效。
+  const permissions = resolveSimpfunPermissions(ctx, exec, { includeSandbox: true });
+  const fullAccess = permissions.fullAccess;
+  let localRoots;
+  let nativeRoots;
+
+  if (operation === 'download' && !fullAccess) {
+    const sandbox = permissions.sandboxPolicy;
+    if (!sandbox) {
+      return '无法确认当前 DSH 本地文件策略，不能证明下载目标可写；下载未执行。';
+    }
+    if (sandbox.mode === 'read-only') {
+      return '当前 DSH 会话为 read-only：下载需要修改本地文件，操作未执行。';
+    }
+    if (sandbox.mode !== 'workspace-write' && sandbox.mode !== 'danger-full-access') {
+      return '无法确认当前 DSH 本地写入范围；下载未执行。';
+    }
+  }
+
+  if (isLocalTransfer && fullAccess && operation === 'upload' && check.isDirectory) {
+    // Full access 目录直传：仍做清单校验（映射合法性/遍历上限），但不询问、不受插件额度约束。
+    const preview = await buildUploadPreview({
+      rootAbs: check.local,
+      remoteTarget: check.remote,
+      normalizeRemote: normalizeRemotePath,
+    });
+    if (!preview.ok) return preview.message;
+    check.batch = preview;
+  }
+
+  if (isLocalTransfer && !fullAccess) {
+    let configuredRoots;
+    try {
+      configuredRoots = readVolatile(config?.localFileRoots);
+    } catch {
+      return '本地传输目录配置不可读；操作未执行。';
+    }
+    localRoots = resolveLocalRoots({ localFileRoots: configuredRoots });
+    if (!localRoots) return '本地传输目录配置格式无效；操作未执行。';
+    const quota = resolveTransferQuota(config);
+    if (!quota.ok) return quota.message;
+
+    if (operation === 'download') {
+      const localCheck = await checkLocalPath(check.local, localRoots, { rejectDirectory: true });
+      if (!localCheck.ok) return localCheck.message;
+      check.local = localCheck.resolved;
+      // 覆盖披露供确认卡展示：本地 stat 即可判定，不连接远端。
+      check.overwrite = localCheck.exists
+        ? { exists: true, sizeBytes: localCheck.sizeBytes }
+        : { exists: false };
+      const downloadQuota = assertTransferQuota({ count: 1, totalBytes: 0, maxFiles: quota.maxFiles, maxMB: quota.maxMB });
+      if (!downloadQuota.ok) return downloadQuota.message;
+      check.maxBytes = quota.maxMB * 1048576;
+
+      if (permissions.sandboxPolicy.mode === 'workspace-write') {
+        const resolvedRoots = await resolveSandboxWritableRoots(permissions.sandboxPolicy);
+        if (!resolvedRoots.ok) return resolvedRoots.message;
+        nativeRoots = resolvedRoots.roots;
+        const nativeCheck = await checkLocalPath(check.local, nativeRoots, { rejectDirectory: true });
+        if (!nativeCheck.ok) {
+          return `DSH workspace-write 不允许写入该下载目标；操作未执行。${nativeCheck.message}`;
+        }
+        check.local = nativeCheck.resolved;
+      }
+
+      const approvedTarget = check.local;
+      const sandbox = permissions.sandboxPolicy;
+      check.validateLocalWrite = async () => {
+        const pluginCheck = await checkLocalPath(approvedTarget, localRoots, { rejectDirectory: true });
+        if (!pluginCheck.ok || !sameLocalTarget(pluginCheck.resolved, approvedTarget)) {
+          throw new Error('下载目标在确认后发生变化或已不在插件允许目录内；未写入本地文件。');
+        }
+        if (sandbox.mode === 'workspace-write') {
+          const nativeCheck = await checkLocalPath(approvedTarget, nativeRoots, { rejectDirectory: true });
+          if (!nativeCheck.ok || !sameLocalTarget(nativeCheck.resolved, approvedTarget)) {
+            throw new Error('下载目标在确认后发生变化或超出 DSH 可写范围；未写入本地文件。');
+          }
+        }
+      };
+    } else if (check.isDirectory) {
+      // 目录批次（根内/根外一致）：清单预览 → 额度预检 → 整批一次确认。
+      const insideCheck = await checkLocalPath(check.local, localRoots, {});
+      check.outsideRoots = !insideCheck.ok || !sameLocalTarget(insideCheck.resolved, check.local);
+      const preview = await buildUploadPreview({
+        rootAbs: check.local,
+        remoteTarget: check.remote,
+        normalizeRemote: normalizeRemotePath,
+      });
+      if (!preview.ok) return preview.message;
+      const batchQuota = assertTransferQuota({
+        count: preview.files.length,
+        totalBytes: preview.totalBytes,
+        maxFiles: quota.maxFiles,
+        maxMB: quota.maxMB,
+      });
+      if (!batchQuota.ok) return batchQuota.message;
+      check.batch = preview;
+    } else {
+      const localCheck = await checkLocalPath(check.local, localRoots, { mustExist: true });
+      if (localCheck.ok) {
+        check.local = localCheck.resolved;
+        const singleQuota = assertTransferQuota({
+          count: 1,
+          totalBytes: check.sizeBytes ?? 0,
+          maxFiles: quota.maxFiles,
+          maxMB: quota.maxMB,
+        });
+        if (!singleQuota.ok) return singleQuota.message;
+      } else if (localCheck.reason === 'outside-roots') {
+        // 根外单文件：一次性授权（不写名单；换文件/实例/远程路径需重新确认）。
+        check.outsideRoots = true;
+      } else {
+        return localCheck.message;
+      }
+    }
+  }
+
   const operationId = `sftp:${operation}`;
-  const autoList = Array.isArray(cfg.autoApprovedOperations) ? cfg.autoApprovedOperations : [];
-  const autoAllowed = spec.approval && !autoList.includes(operationId);
-  const needsApproval = spec.approval && (isLocalTransfer || autoAllowed);
+  let autoAllowed = false;
+  if (!fullAccess && spec.approval && !isLocalTransfer) {
+    try {
+      const configured = readVolatile(config?.autoApprovedOperations);
+      autoAllowed = Array.isArray(configured) && configured.includes(operationId);
+    } catch {
+      autoAllowed = false;
+    }
+  }
+  const needsApproval = spec.approval && !fullAccess && !autoAllowed;
   let persistNote = '';
   if (needsApproval) {
+    if (permissions.approvalPolicy === 'never') {
+      return '当前 DSH 会话审批策略为 never，且没有适用的 SFTP 操作授权；操作未执行。';
+    }
+    if (permissions.approvalPolicy !== 'ask') {
+      return '无法确认当前 DSH 会话审批策略；SFTP 操作未执行。';
+    }
     let decision;
     try {
       decision = await askSftpApproval(
         ctx,
         summarizeApproval(operation, instanceId, check),
-        buildApprovalDetail(operation, instanceId),
+        buildApprovalDetail(operation, instanceId, check, isLocalTransfer),
         exec.agent,
         exec.signal,
         !isLocalTransfer,
@@ -453,19 +672,59 @@ export async function executeSftp(ctx, config, deps, args, exec = {}) {
     if (decision === 'always') persistNote = await persistSftpAutoApproval(ctx, operationId);
   }
 
-  // 凭据门（懒获取 + TTL；四元组永不进任何返回文案）。
-  const credential = await getSftpCredential(ctx, cfg, deps, instanceId);
-  if (!credential.ok) return renderSftpCredentialFailure(credential);
+  if (operation === 'download' && typeof check.validateLocalWrite === 'function') {
+    try {
+      await check.validateLocalWrite();
+    } catch (error) {
+      return `${error?.message || '下载目标权限复核失败'} 下载未执行。`;
+    }
+  }
 
-  // 执行（in-process ssh2-sftp-client）；连接被拒/认证失败 → 删记录强制刷新凭据，重试一次。
-  const audit = `已执行操作：sftp:${operation}（实例 ${instanceId}）`;
-  const runWith = (cred) => runOperation({
-    operation,
-    check,
-    credential: cred,
-    exec,
-    clientFactory: deps && deps.sftpClientFactory,
-  });
+  if (operation === 'upload' && !fullAccess) {
+    const verification = await verifyUploadBeforeExecution(check);
+    if (verification) return verification;
+  }
+
+  const permissionNote = fullAccess
+    ? `权限来源：${permissionSourceText(permissions)}`
+    : autoAllowed
+      ? `权限来源：插件免审批名单（${operationId}）`
+      : needsApproval
+        ? `权限来源：本次用户确认（${permissionSourceText(permissions)}）`
+        : '权限来源：只读操作';
+
+  if (exec && exec.signal && exec.signal.aborted) {
+    return 'SFTP 操作已取消（收到中止信号），未获取凭据。';
+  }
+  const credential = await getSftpCredential(ctx, config, deps, instanceId, exec && exec.signal);
+  if (exec && exec.signal && exec.signal.aborted) {
+    return 'SFTP 操作已取消（收到中止信号），未建立连接。';
+  }
+  if (!credential.ok) {
+    const lines = [renderSftpCredentialFailure(credential)];
+    lines.push(`${permissionNote}；执行结果：未执行（凭据获取失败）。`);
+    return lines.join('\n');
+  }
+
+  const executableFiles = check.executable ?? check.batch?.files;
+  const audit = check.batch
+    ? `已执行操作：sftp:upload（批量 ${executableFiles.length} 项，实例 ${instanceId}）`
+    : `已执行操作：sftp:${operation}（实例 ${instanceId}）`;
+  const runWith = (cred) => (check.batch
+    ? runSftpBatchUpload({
+      files: executableFiles,
+      remoteRoot: check.remote,
+      credential: cred,
+      signal: exec && exec.signal,
+      clientFactory: deps && deps.sftpClientFactory,
+    })
+    : runOperation({
+      operation,
+      check,
+      credential: cred,
+      exec,
+      clientFactory: deps && deps.sftpClientFactory,
+    }));
   let result = await runWith(credential);
   if (result && result.refused) {
     try {
@@ -473,9 +732,16 @@ export async function executeSftp(ctx, config, deps, args, exec = {}) {
     } catch {
       // 删除失败不阻断：继续重取
     }
-    const refreshed = await getSftpCredential(ctx, cfg, deps, instanceId);
+    const refreshed = await getSftpCredential(ctx, config, deps, instanceId, exec && exec.signal);
+    if (exec && exec.signal && exec.signal.aborted) {
+      return 'SFTP 操作已取消（收到中止信号），未建立连接。';
+    }
     if (!refreshed.ok) {
-      return renderSftpCredentialFailure(refreshed) + '\n' + audit;
+      const lines = [renderSftpCredentialFailure(refreshed)];
+      if (persistNote) lines.push(persistNote);
+      lines.push(`${permissionNote}；执行结果：失败（凭据刷新失败）。`);
+      lines.push(audit);
+      return lines.join('\n');
     }
     result = await runWith(refreshed);
     if (result && result.refused) {
@@ -483,13 +749,26 @@ export async function executeSftp(ctx, config, deps, args, exec = {}) {
         '连接被拒绝：已强制刷新凭据并重试一次仍失败。可能是实例未开机、端口未放行或平台已轮换凭据，请稍后重试或到简幻欢官方面板确认。',
       ];
       if (persistNote) lines.push(persistNote);
+      lines.push(`${permissionNote}；执行结果：失败（重试后仍被拒绝）。`);
       lines.push(audit);
       return lines.join('\n');
     }
   }
-  const body = result.ok ? result.text : renderSftpFailure(result);
+  const body = result.ok
+    ? (check.batch && Array.isArray(result.items)
+      ? renderBatchUploadOutcome({
+        items: result.items,
+        preview: check.batch,
+        aborted: result.aborted === true,
+        changedSources: check.changedSources,
+        unconfirmed: check.unconfirmed,
+      })
+      : result.text)
+    : renderSftpFailure(result);
   const lines = [body];
   if (persistNote) lines.push(persistNote);
+  // 批量结果的执行结果统计由 renderBatchUploadOutcome 输出，这里只补权限来源。
+  lines.push(result.ok && !check.batch ? `${permissionNote}；执行结果：成功。` : result.ok ? `${permissionNote}。` : `${permissionNote}；执行结果：失败。`);
   lines.push(audit);
   return lines.join('\n');
 }

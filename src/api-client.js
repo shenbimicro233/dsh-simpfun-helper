@@ -11,14 +11,17 @@ const NETWORK_FALLBACK_MSG = '网络请求失败';
 const CANCELLED_MSG = '请求已取消';
 const BODY_READ_FAIL_MSG = '响应读取失败';
 
-/** 掩码文本中的敏感串（UID 形式 token、sftp(s)://user:password@ 凭据、password/passwd 字段值）；非字符串原样返回。 */
+/** Mask credentials in diagnostic text; non-string input is returned unchanged. */
 export function maskSecrets(text) {
   if (typeof text !== 'string') return text;
   let out = text;
   out = out.replace(/(UID:[^:\s]+:[A-Za-z0-9]+)/g, '[已脱敏]');
   out = out.replace(/(sftps?):\/\/[^\s\/@]+@/g, '$1://[已脱敏]@');
-  out = out.replace(/((["'])(?:password|passwd)\2\s*:\s*)(["'])[^"']*\3/gi, '$1$3[已脱敏]$3');
+  out = out.replace(/((['"])(?:password|passwd|token|secret|authorization)\2\s*:\s*)(['"])[^'"]*\3/gi, '$1$3[已脱敏]$3');
   out = out.replace(/((?:^|\n)[ \t]*(?:password|passwd)[ \t]*:[ \t]*)([^\n]+)/gi, '$1[已脱敏]');
+  out = out.replace(/(?<!["'])\bauthorization(\s*[:=]\s*)(Bearer\s+)?[^\s,;}]+/gi, 'authorization$1$2[已脱敏]');
+  out = out.replace(/(?<!["'])\b(password|passwd|token|secret)(\s*[:=]\s*)([^\s,;}]+)/gi, '$1$2[已脱敏]');
+  out = out.replace(/\bBearer\s+\S+/gi, 'Bearer [已脱敏]');
   return out;
 }
 

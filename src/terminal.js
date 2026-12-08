@@ -5,6 +5,7 @@
  */
 
 import { normalizeResult } from './normalize.js';
+import { maskSecrets } from './api-client.js';
 
 /** exec 默认静默窗口（毫秒）：最后一帧后等待多久判定输出结束。 */
 export const DEFAULT_QUIET_MS = 2500;
@@ -56,11 +57,26 @@ export function frameToLines(raw) {
   return [`[事件] ${event}${statusText}`];
 }
 
-/** 拼接文本（超限保留尾部）。 */
-function tailJoin(chunks, limit) {
+function safeTerminalText(value, authToken) {
+  let text = maskSecrets(typeof value === 'string' ? value : String(value ?? ''));
+  if (typeof authToken === 'string' && authToken !== '') text = text.split(authToken).join('[已脱敏]');
+  return text.slice(0, OUTPUT_LIMIT);
+}
+
+function safeTerminalError(error) {
+  let detail;
+  try {
+    detail = error && typeof error.message === 'string' ? error.message : String(error);
+  } catch {
+    detail = '未知终端请求异常';
+  }
+  return maskSecrets(detail).slice(0, 500);
+}
+
+function tailJoin(chunks, limit, authToken) {
   let text = chunks.join('\n');
   if (text.length > limit) text = '…（前段已截断）\n' + text.slice(text.length - limit);
-  return text;
+  return safeTerminalText(text, authToken);
 }
 
 /** 服务器控制台「未知命令」类回显的窄匹配（避免对普通输出误报）。 */
@@ -104,12 +120,16 @@ export function runTerminalSession({ socketUrl, authToken, commands = [], pullLo
       clearTimeout(flushFallbackTimer);
       if (signal) signal.removeEventListener('abort', onAbort);
       try { if (ws && ws.readyState <= 1) ws.close(); } catch { /* 尽力而为 */ }
-      resolve(result);
+      const safeResult = { ...result };
+      if (typeof safeResult.output === 'string') safeResult.output = safeTerminalText(safeResult.output, authToken);
+      if (typeof safeResult.msg === 'string') safeResult.msg = safeTerminalText(safeResult.msg, authToken).slice(0, 500);
+      if (typeof safeResult.stage === 'string') safeResult.stage = safeTerminalText(safeResult.stage, authToken).slice(0, 80);
+      resolve(safeResult);
     };
 
     const armQuiet = () => {
       clearTimeout(quietTimer);
-      quietTimer = setTimeout(() => settle({ ok: true, output: tailJoin(chunks, OUTPUT_LIMIT) }), quietMs);
+      quietTimer = setTimeout(() => settle({ ok: true, output: tailJoin(chunks, OUTPUT_LIMIT, authToken) }), quietMs);
     };
 
     function onAbort() {
@@ -123,7 +143,7 @@ export function runTerminalSession({ socketUrl, authToken, commands = [], pullLo
     hardTimer = setTimeout(() => {
       if (!authOk && jwtNoiseMsg) settle({ ok: false, stage: 'auth', msg: jwtNoiseMsg });
       else if (!sawAnyFrame) settle({ ok: false, stage: 'auth', msg: '终端鉴权超时：连接建立后未在时限内收到任何服务端帧。' });
-      else settle({ ok: true, output: tailJoin(chunks, OUTPUT_LIMIT) });
+      else settle({ ok: true, output: tailJoin(chunks, OUTPUT_LIMIT, authToken) });
     }, Math.max(totalMs, AUTH_TIMEOUT_MS));
 
     const send = (payload) => {
@@ -196,13 +216,13 @@ export function runTerminalSession({ socketUrl, authToken, commands = [], pullLo
 
     add('close', () => {
       if (!authOk && jwtNoiseMsg) settle({ ok: false, stage: 'auth', msg: jwtNoiseMsg });
-      else settle({ ok: true, output: tailJoin(chunks, OUTPUT_LIMIT) });
+      else settle({ ok: true, output: tailJoin(chunks, OUTPUT_LIMIT, authToken) });
     });
 
     add('error', () => {
       if (settled) return;
       settle(sawAnyFrame
-        ? { ok: true, output: tailJoin(chunks, OUTPUT_LIMIT) }
+        ? { ok: true, output: tailJoin(chunks, OUTPUT_LIMIT, authToken) }
         : { ok: false, stage: 'connect', msg: '终端连接失败（WebSocket 错误），请确认实例在线后重试。' });
     });
   });
@@ -219,7 +239,21 @@ export async function runTerminal(deps, args, mode, exec = {}) {
   const path = '/api/ins/' + encodeURIComponent(instanceId) + '/ws';
   // 先过 normalizeResult 再解读 body；业务失败与 HTTP 失败走同一 __failure 透传
   // （tools 层统一渲染），避免落到「终端连接信息不完整」的误报。
-  const info = normalizeResult(await api.get(path, { signal: exec.signal }));
+  let rawInfo;
+  try {
+    rawInfo = await api.get(path, { signal: exec.signal });
+  } catch (error) {
+    return {
+      __failure: {
+        ok: false,
+        kind: 'network',
+        status: 0,
+        code: 'TERMINAL_REQUEST_FAILED',
+        msg: '终端连接信息请求失败：' + safeTerminalError(error),
+      },
+    };
+  }
+  const info = normalizeResult(rawInfo);
   if (!info.ok) return { __failure: info };
   const data = (info.data && info.data.data) || {};
   const socket = data.socket;
@@ -232,7 +266,7 @@ export async function runTerminal(deps, args, mode, exec = {}) {
     try { const u = new URL(socket); host = u.protocol + '//' + u.host + u.pathname; } catch { /* 保留原文 */ }
     return '终端 WebSocket 地址：' + host
       + '\n鉴权 token 已就绪（不展示）。连接协议：连接后发送 {"event":"auth","args":[<token>]}，命令帧 {"event":"send command","args":[<命令>]}。'
-      + '\n执行命令请使用 simpfun_terminal 的 exec 操作（逐次确认）。';
+      + '\n执行命令请使用 simpfun_terminal 的 exec 操作，是否需要确认取决于当前 DSH 会话权限。';
   }
   const quietMs = Math.min(Math.max(Number(args.waitMs) || 0, 800), 8000);
   const session = await runTerminalSession({
@@ -243,8 +277,8 @@ export async function runTerminal(deps, args, mode, exec = {}) {
     quietMs,
     signal: exec.signal,
   });
-  if (!session.ok) return '终端会话失败（' + session.stage + '）：' + session.msg;
-  const output = session.output.trim();
+  if (!session.ok) return '终端会话失败（' + safeTerminalText(session.stage, token) + '）：' + safeTerminalText(session.msg, token);
+  const output = safeTerminalText(session.output.trim(), token);
   if (output === '') return '（会话已建立，静默窗口内没有新输出。）';
   const hint = mode === 'exec' ? unknownCommandHint(output) : '';
   return hint ? output + '\n' + hint : output;

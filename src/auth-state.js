@@ -10,7 +10,18 @@ export const SIMPFUN_TOKEN_INVALID = 'SIMPFUN_TOKEN_INVALID';
 
 /** 读取当前登录态：无凭据记录为 'absent'，其余取记录 payload.status（缺省 'unknown'）。 */
 export async function authState(ctx) {
-  const record = await readApiTokenRecord(ctx);
+  let record;
+  try {
+    record = await readApiTokenRecord(ctx);
+  } catch {
+    return {
+      state: 'invalid',
+      username: null,
+      uid: null,
+      statusDetail: 'unavailable',
+      lastCheckedAt: null,
+    };
+  }
   const payload = record && record.payload;
   if (!payload || !payload.token) {
     return { state: 'absent', username: null, uid: null, statusDetail: null, lastCheckedAt: null };
@@ -36,6 +47,9 @@ export function authGuidance(state) {
     case 'absent':
       return '尚未登录简幻欢账号：请先调用 simpfun_login，在弹出的本地登录页输入账号密码完成登录。';
     case 'invalid':
+      if (state.statusDetail === 'unavailable') {
+        return '无法读取简幻欢凭据状态；操作未执行，请稍后重试或重新执行 simpfun_login。';
+      }
       return `${SIMPFUN_TOKEN_INVALID}：简幻欢凭据已失效${state.username ? `（账号 ${state.username}）` : ''}，请重新执行 simpfun_login。`;
     case 'blocked':
       return '当前网络/运营商被简幻欢访问策略限制（白名单）：请更换网络环境，或按平台提示在微信小程序完成认证后重试。';

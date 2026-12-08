@@ -4,7 +4,7 @@
  * checkLocalPath 本地路径白名单校验（realpath 解析，防穿越/符号链接逃逸）。
  */
 
-import { realpath, stat } from 'node:fs/promises';
+import { realpath, stat, lstat } from 'node:fs/promises';
 import { isAbsolute, join, parse, resolve, sep } from 'node:path';
 
 /** 实例 id 白名单：1–16 位纯数字（serverid 实际形态；杜绝 ../、编码偏移与命令行元字符）。 */
@@ -52,63 +52,100 @@ async function resolveReal(target) {
   for (;;) {
     try {
       const real = await realpath(current);
+      if (suffix.length) {
+        const info = await stat(real);
+        if (!info.isDirectory()) return null;
+      }
       return suffix.length ? join(real, ...suffix) : real;
     } catch (err) {
       const code = err && err.code;
       if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
       const parent = parse(current).dir;
       if (parent === current) return null;
-      suffix.unshift(parse(current).name);
+      suffix.unshift(parse(current).base);
       current = parent;
     }
   }
 }
 
-/**
- * 本地路径白名单校验（upload/download 的 localPath 唯一入口）：绝对路径 → realpath →
- * 必须落在某个根内；通过后返回解析后的绝对路径——审批所示即实际传给 SFTP 客户端的路径。
- */
-export async function checkLocalPath(localPath, roots, options = {}) {
+/** 解析绝对本地路径；可要求存在（upload 允许目录）、可拒绝已有目录作为下载目标。 */
+export async function resolveLocalPath(localPath, options = {}) {
   const mustExist = options.mustExist === true;
+  const rejectDirectory = options.rejectDirectory === true;
+  const allowDirectory = options.allowDirectory === true;
   if (typeof localPath !== 'string' || localPath.trim() === '') {
     return { ok: false, message: '本地路径不能为空。' };
   }
-  if (!Array.isArray(roots) || roots.length === 0) {
-    return { ok: false, message: '本地文件白名单为空：请在插件配置 localFileRoots 配置允许的根目录，或恢复默认（工作区/桌面/下载）。' };
+  if (localPath.includes('\u0000')) {
+    return { ok: false, message: '本地路径包含非法空字节。' };
   }
   if (!isAbsolute(localPath) && !localPath.startsWith('\\\\') && !localPath.startsWith('//')) {
     return { ok: false, message: `本地路径必须是绝对路径：${sanitizeApprovalText(localPath, 200)}` };
   }
   const target = resolve(localPath);
+  let linkInfo;
+  try {
+    linkInfo = await lstat(target);
+  } catch (err) {
+    if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+      return { ok: false, message: `本地路径无法访问：${sanitizeApprovalText(localPath, 200)}` };
+    }
+  }
   const real = await resolveReal(target);
   if (!real) {
     return { ok: false, message: `本地路径无法定位（目录不存在或不可达）：${sanitizeApprovalText(localPath, 200)}` };
   }
-  let sizeMB;
-  if (mustExist) {
-    try {
-      const info = await stat(real);
-      if (!info.isFile()) return { ok: false, message: '本地路径不是文件。' };
-      sizeMB = info.size / 1048576;
-    } catch {
+  let info;
+  try {
+    info = await stat(real);
+  } catch (err) {
+    if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+      return { ok: false, message: `本地路径无法访问：${sanitizeApprovalText(localPath, 200)}` };
+    }
+    if (mustExist) {
       return { ok: false, message: `本地文件不存在：${sanitizeApprovalText(localPath, 200)}` };
     }
+    if (linkInfo?.isSymbolicLink()) {
+      return { ok: false, message: `本地符号链接目标无法定位：${sanitizeApprovalText(localPath, 200)}` };
+    }
   }
-  const targetKey = dirKey(stripWin32Prefix(real));
+  if (mustExist && info && !info.isFile()) {
+    if (allowDirectory && info.isDirectory()) {
+      const directoryResult = { ok: true, resolved: real, exists: true, isDirectory: true };
+      return directoryResult;
+    }
+    return { ok: false, message: '本地路径不是文件。' };
+  }
+  if (rejectDirectory && info && !info.isFile()) return { ok: false, message: '下载目标已存在但不是普通文件。' };
+  const result = { ok: true, resolved: real, exists: Boolean(info) };
+  if (info && info.isFile()) {
+    result.sizeBytes = info.size;
+    if (mustExist) result.sizeMB = info.size / 1048576;
+  }
+  return result;
+}
+
+/**
+ * 本地路径白名单校验：解析目标后检查其真实路径是否位于任一配置根目录内。
+ */
+export async function checkLocalPath(localPath, roots, options = {}) {
+  if (!Array.isArray(roots) || roots.length === 0) {
+    return { ok: false, message: '本地文件白名单为空：请在插件配置 localFileRoots 配置允许的根目录，或恢复默认（工作区/桌面/下载）。' };
+  }
+  const resolved = await resolveLocalPath(localPath, options);
+  if (!resolved.ok) return resolved;
+  const targetKey = dirKey(stripWin32Prefix(resolved.resolved));
   for (const root of roots) {
     if (typeof root !== 'string' || root.trim() === '') continue;
     const realRoot = await resolveReal(resolve(root));
-    if (!realRoot) continue; // 不存在的根：忽略
+    if (!realRoot) continue;
     const rootKey = dirKey(stripWin32Prefix(realRoot));
-    if (targetKey.startsWith(rootKey)) {
-      const result = { ok: true, resolved: real };
-      if (mustExist) result.sizeMB = sizeMB;
-      return result;
-    }
+    if (targetKey.startsWith(rootKey)) return resolved;
   }
   return {
     ok: false,
-    message: `本地路径不在允许的目录白名单内：${sanitizeApprovalText(real, 200)}\n`
+    reason: 'outside-roots',
+    message: `本地路径不在允许的目录白名单内：${sanitizeApprovalText(resolved.resolved, 200)}\n`
       + '允许的根目录：' + roots.map((root) => sanitizeApprovalText(root, 80)).join('；')
       + '（可在插件配置 localFileRoots 调整）。下载/上传仅限这些目录内的文件。',
   };

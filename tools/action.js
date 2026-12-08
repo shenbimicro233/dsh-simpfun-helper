@@ -2,7 +2,9 @@
  * simpfun_action 工具——本插件唯一变更通道，带审批门。
  */
 import { ACTION_OPERATION_IDS, ACTION_REGISTRY } from '../src/actions.js';
-import { readVolatileConfig } from '../src/config.js';
+import { readVolatile } from '../src/config.js';
+import { resolveSimpfunPermissions, permissionSourceText } from '../src/permissions.js';
+import { persistOperationGrant } from '../src/permission-preferences.js';
 import { maskSecrets } from '../src/api-client.js';
 import { authGuidance, authState } from '../src/auth-state.js';
 import { normalizeResult } from '../src/normalize.js';
@@ -10,9 +12,6 @@ import { assertInstanceId, sanitizeApprovalText } from '../src/validate.js';
 
 /** 审批问题稳定 id（答案回执按它定位）。 */
 const APPROVAL_QUESTION_ID = 'simpfun-action-approval';
-
-/** configEditor 中的插件条目 id（cordis.patch.yml `- id: simpfun-agent`）。 */
-const CONFIG_ENTRY_ID = 'simpfun-agent';
 
 /** approval 三选项标签（须与 options 一一对应，见 dsh-user-questions 校验）。 */
 const APPROVE_LABEL = '允许';
@@ -49,7 +48,7 @@ async function askApproval(ctx, spec, operation, instanceId, params, agent, sign
     `${spec.summarize(instanceId, params)}（${formatKeyParams(params)}）`,
     600,
   );
-  const detail = `即将调用简幻欢 API 执行变更操作 ${operation}（${spec.label}），实例 ${shownId}。允许：仅本次执行；总是允许：本次执行且该操作今后免审批；拒绝：取消，不发送任何请求。`;
+  const detail = `即将调用简幻欢 API 执行变更操作 ${operation}（${spec.label}），实例 ${shownId}。允许：仅本次执行；总是允许：本次执行且该操作今后免审批；拒绝：取消，不发送任何请求。本确认属于插件的持久授权层；DSH 会话审批策略决定本次能否询问。`;
   const answer = await ctx.userQuestions.ask({
     agent,
     questions: [{
@@ -75,29 +74,19 @@ async function askApproval(ctx, spec, operation, instanceId, params, agent, sign
     ? answer.answers.find((entry) => entry && entry.id === APPROVAL_QUESTION_ID)
     : undefined;
   const selected = Array.isArray(item?.selected) ? item.selected : [];
-  if (selected.includes(ALWAYS_LABEL)) return 'always';
-  if (selected.includes(APPROVE_LABEL)) return 'allow';
+  if (selected.length !== 1) return 'deny';
+  if (selected[0] === ALWAYS_LABEL) return 'always';
+  if (selected[0] === APPROVE_LABEL) return 'allow';
   return 'deny';
 }
 
 /** 「总是允许」→ 把 operation 追加进 autoApprovedOperations（幂等去重）。 */
 async function persistAutoApproval(ctx, operation) {
-  try {
-    const entries = typeof ctx.configEditor?.entries === 'function' ? ctx.configEditor.entries() : [];
-    const entry = entries.find((candidate) => candidate && candidate.options && candidate.options.id === CONFIG_ENTRY_ID);
-    if (!entry) throw new Error('config entry not found');
-    await ctx.configEditor.edit(entry, (current) => ({
-      ...current,
-      autoApprovedOperations: [...new Set([...((current && current.autoApprovedOperations) || []), operation])],
-    }));
-    return '';
-  } catch {
-    return '（提示：免审批偏好写入失败，下次同操作仍会再次询问。）';
-  }
+  return persistOperationGrant(ctx, operation);
 }
 
 /** 渲染失败结果：head + 按失败类型的补充行 + 免审批写入提示（如有）+ 审计行。 */
-function renderFailure(operation, instanceId, result, persistNote) {
+function renderFailure(operation, instanceId, result, persistNote, permissionNote) {
   const audit = `已执行操作：${operation}（实例 ${instanceId}）`;
   const head = `操作未成功：${result.msg || '服务端未给出说明'}`;
   const lines = [head];
@@ -111,14 +100,13 @@ function renderFailure(operation, instanceId, result, persistNote) {
     lines.push('未自动重试；是否重发由你决定。');
   }
   if (persistNote) lines.push(persistNote);
+  if (permissionNote) lines.push(permissionNote);
   lines.push(audit);
   return lines.join('\n');
 }
 
 /** 执行一次 simpfun_action 调用：注册表定位+校验 → 登录态预检 → 审批门 → 请求 → 渲染。 */
 export async function runSimpfunAction(ctx, config, deps, args, exec = {}) {
-  // volatile 合规：每次操作入口做一次配置快照；快照可跨本次操作内的 await，不跨操作复用。
-  const cfg = readVolatileConfig(config);
   const operation = args?.operation;
   const params = args?.params;
   const spec = Object.prototype.hasOwnProperty.call(ACTION_REGISTRY, operation) ? ACTION_REGISTRY[operation] : undefined;
@@ -139,10 +127,25 @@ export async function runSimpfunAction(ctx, config, deps, args, exec = {}) {
     return authGuidance(state);
   }
 
-  // 审批门：免审批名单命中直接执行；否则逐次询问。
-  const autoList = Array.isArray(cfg.autoApprovedOperations) ? cfg.autoApprovedOperations : [];
+  const permissions = resolveSimpfunPermissions(ctx, exec);
+  let autoList = [];
+  if (!permissions.fullAccess) {
+    try {
+      const configured = readVolatile(config?.autoApprovedOperations);
+      autoList = Array.isArray(configured) ? configured : [];
+    } catch {
+      return '免审批配置当前不可读；操作未执行。';
+    }
+  }
+  const autoAllowed = autoList.includes(operation);
   let persistNote = '';
-  if (!autoList.includes(operation)) {
+  if (!permissions.fullAccess && !autoAllowed) {
+    if (permissions.approvalPolicy === 'never') {
+      return '当前 DSH 会话审批策略为 never，且没有适用的免审批授权；未发送任何请求。';
+    }
+    if (permissions.approvalPolicy !== 'ask') {
+      return '无法确认当前 DSH 会话审批策略；操作未执行。';
+    }
     let decision;
     try {
       decision = await askApproval(ctx, spec, operation, instanceId, params, exec?.agent, exec?.signal);
@@ -152,19 +155,34 @@ export async function runSimpfunAction(ctx, config, deps, args, exec = {}) {
     if (decision === 'deny') {
       return '操作已取消：未向简幻欢发送任何请求。';
     }
+    if (exec?.signal?.aborted) {
+      return '操作已取消：未向简幻欢发送任何请求。';
+    }
     if (decision === 'always') {
       persistNote = await persistAutoApproval(ctx, operation);
     }
   }
+  const permissionNote = `权限来源：${permissions.fullAccess
+    ? permissionSourceText(permissions)
+    : autoAllowed ? '插件免审批名单' : `本次用户确认（${permissionSourceText(permissions)}）`}`;
 
   // 执行（唯一变更通道；不自动重试）。仅真实发过请求的路径携带审计行。
   const audit = `已执行操作：${operation}（实例 ${instanceId}）`;
+  if (exec?.signal?.aborted) {
+    return '操作已取消：未向简幻欢发送任何请求。';
+  }
   let raw;
   try {
     raw = await spec.request(deps, instanceId, params, exec?.signal);
   } catch (err) {
-    const detail = err && err.message ? err.message : String(err);
-    return `请求执行异常：${detail}\n${audit}`;
+    let detail;
+    try {
+      detail = err && typeof err.message === 'string' ? err.message : String(err);
+    } catch {
+      detail = '未知请求异常';
+    }
+    detail = maskSecrets(detail).slice(0, 500);
+    return `请求执行异常：${detail}\n${permissionNote}\n${audit}`;
   }
   const result = normalizeResult(raw);
   if (result.ok) {
@@ -182,14 +200,15 @@ export async function runSimpfunAction(ctx, config, deps, args, exec = {}) {
       }
     }
     if (persistNote) lines.push(persistNote);
+    lines.push(permissionNote);
     lines.push(audit);
     return lines.join('\n');
   }
-  return renderFailure(operation, instanceId, result, persistNote);
+  return renderFailure(operation, instanceId, result, persistNote, permissionNote);
 }
 
 /** simpfun_action 工具描述（模型可见，中文）。 */
-const TOOL_DESCRIPTION = '对简幻欢实例执行变更类操作（本插件唯一变更通道；除配置 autoApprovedOperations 已免审批的操作外，执行前会弹出确认框，用户拒绝则不发送任何请求）。operation 与 params：'
+const TOOL_DESCRIPTION = '对简幻欢实例执行变更类操作（先校验实例和参数，并检查登录状态；普通 Full access 会话按 DSH 权限直接执行，其余会话按有效审批策略和 autoApprovedOperations 处理，never 策略不会弹出插件确认框）。operation 与 params：'
   + 'power→{action:start|stop|restart|kill}；'
   + 'traffic_mode→{action:set_reset_cd|auto_reset|manual_reset|disable_more_traffic|enable_more_traffic, cd?:整数分钟（set_reset_cd 必填；注意单位是分钟——simpfun_instance 显示的 traffic.cd 是秒，勿混用）}；'
   + 'set_main_port→{portId:端口内部 ID 整数，可先用 simpfun_instance 查看 allocations 列表}；'
@@ -213,7 +232,7 @@ export async function registerActionTools(ctx, config, deps) {
         enum: [...ACTION_OPERATION_IDS],
         description: '变更操作类型：power（开机/关机/重启/强制结束）、traffic_mode（流量模式切换）、set_main_port（设置主端口）、rename_instance（实例改名）、backup_create（创建备份）、schedule_create（创建计划任务）、schedule_delete（删除计划任务）、cancel_task（取消任务）、reset_sftp_password（重置 SFTP 密码）',
       },
-      instanceId: { type: 'string', required: true, description: '目标实例 ID（serverid，字符串形式）' },
+      instanceId: { type: 'string', required: true, description: '目标实例 ID（serverid，1–16 位数字字符串）' },
       params: { type: 'object', additionalProperties: true, description: '按操作而定的参数对象，见工具描述；非法参数会得到中文校验错误' },
     },
     output: {

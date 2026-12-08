@@ -3,7 +3,14 @@
  */
 
 import Client from 'ssh2-sftp-client';
+import { createWriteStream } from 'node:fs';
+import { mkdir, rename, unlink } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { dirname } from 'node:path';
 import { maskSecrets } from './api-client.js';
+import { joinRemotePath } from './sftp-transfer.js';
 
 /** 输出文本上限（字节字符数），超限截断并附提示。 */
 export const SFTP_OUTPUT_LIMIT = 4096;
@@ -381,8 +388,28 @@ async function runClientOperation(client, spec) {
       return `已上传 ${local} → ${remote}（约 ${Math.round((sizeMB ?? 0) * 10) / 10}MB）。\n${syncNote}`;
     }
     case 'download': {
-      await client.get(remote, local);
-      return `已下载 ${remote} → ${local}。`;
+      const maxBytes = Number.isFinite(spec.maxBytes) && spec.maxBytes > 0 ? spec.maxBytes : undefined;
+      if (typeof spec.validateLocalWrite === 'function') await spec.validateLocalWrite();
+      if (maxBytes !== undefined) {
+        // 受限额度预检：远端元数据优先（stat 失败不阻断，随后由流式计数兜底）。
+        let remoteSize;
+        try {
+          const info = await client.stat(remote);
+          if (info && Number.isFinite(info.size)) remoteSize = info.size;
+        } catch {
+          remoteSize = undefined;
+        }
+        if (remoteSize !== undefined && remoteSize > maxBytes) {
+          throw new Error(`远程文件 ${remote} 大小 ${formatSize(remoteSize)} 超过受限传输配额（${formatSize(maxBytes)}）：未写入本地文件。`);
+        }
+      }
+      await mkdir(dirname(local), { recursive: true });
+      if (typeof spec.validateLocalWrite === 'function') await spec.validateLocalWrite();
+      if (maxBytes === undefined) {
+        await client.get(remote, local);
+        return `已下载 ${remote} → ${local}。`;
+      }
+      return downloadWithQuota(client, remote, local, maxBytes, spec.signal);
     }
     default:
       return `不支持的操作 ${String(operation)}`;
@@ -416,4 +443,140 @@ export async function runSftpOperation(spec) {
   } finally {
     await closeClient(client);
   }
+}
+
+/** 受限下载的逐字节计数器：超过配额立即中止整个管道（临时文件由调用方清理）。 */
+class QuotaCountTransform extends Transform {
+  constructor(maxBytes, remote) {
+    super();
+    this.maxBytes = maxBytes;
+    this.remote = remote;
+    this.total = 0;
+  }
+
+  _transform(chunk, _encoding, callback) {
+    this.total += chunk.length;
+    if (this.total > this.maxBytes) {
+      callback(new Error(`远程文件 ${this.remote} 实际传输 ${formatSize(this.total)} 超过受限传输配额（${formatSize(this.maxBytes)}）：已中止，本地目标未被改动。`));
+      return;
+    }
+    callback(null, chunk);
+  }
+}
+
+/**
+ * 受限流式下载：写入同目录临时文件并逐字节计数；超限/取消即中止并删除临时文件，
+ * 成功后原子替换本地目标——覆盖场景下原文件在下载失败或取消时保持不变。
+ */
+async function downloadWithQuota(client, remote, local, maxBytes, signal) {
+  const temp = `${local}.simpsftp-${randomBytes(8).toString('hex')}.part`;
+  const counter = new QuotaCountTransform(maxBytes, remote);
+  let readStream;
+  const destroyRead = () => {
+    if (readStream && typeof readStream.destroy === 'function') {
+      try { readStream.destroy(); } catch { /* 已销毁 */ }
+    }
+  };
+  try {
+    await raceAbort((async () => {
+      readStream = await client.get(remote);
+      await pipeline(readStream, counter, createWriteStream(temp, { flags: 'w' }));
+    })(), signal, () => { void closeClient(client); void destroyRead(); });
+    await rename(temp, local);
+    return `已下载 ${remote} → ${local}（${counter.total} 字节）。`;
+  } catch (err) {
+    destroyRead();
+    try { await unlink(temp); } catch { /* 临时文件不存在或已被替换 */ }
+    throw err;
+  }
+}
+
+/**
+ * 批量上传（受限目录批次与 Full access 直通共用执行器）：
+ * 单连接按批准清单顺序执行；逐项父目录递归创建、put、按 start.sh 同步属主与权限。
+ * 返回 { ok, items, aborted }；连接级失败返回 refused/aborted 形态（与 runSftpOperation 一致，由网关消费重试）。
+ */
+export async function runSftpBatchUpload(spec) {
+  const files = Array.isArray(spec.files) ? spec.files : [];
+  const { remoteRoot, credential, signal } = spec;
+  const factory = spec.clientFactory ?? defaultClientFactory;
+  const items = files.map((file) => ({ rel: file.rel, remote: file.remote, bytes: file.bytes, status: 'pending', note: '' }));
+  let client;
+  let aborted = false;
+  try {
+    ensureNotAborted(signal);
+    client = factory();
+    await raceAbort(
+      client.connect(buildConnectOptions(credential)),
+      signal,
+      () => { void closeClient(client); },
+    );
+    // 远程根状态核对：已存在且不是目录 → 整批终止（零写入）。
+    try {
+      const info = await client.stat(remoteRoot);
+      if (info && !statSaysDirectory(info)) {
+        return { ok: false, message: `远程目标 ${remoteRoot} 已存在且不是目录，不能作为批量上传根目录；未写入任何远程文件。` };
+      }
+    } catch {
+      // 不存在 → 由 mkdir 创建。
+    }
+    try {
+      await raceAbort(client.mkdir(remoteRoot, true), signal, () => { void closeClient(client); });
+    } catch (err) {
+      if ((signal && signal.aborted) || (err && err.aborted)) throw err;
+      // 已存在或服务端差异：由逐文件父目录 mkdir 与 put 呈现真实错误。
+    }
+    const snapshot = await resolveStartShSnapshot(client);
+    const createdDirs = new Set();
+    for (let i = 0; i < files.length; i += 1) {
+      const item = items[i];
+      if (aborted) {
+        item.status = 'not-started';
+        continue;
+      }
+      if (signal && signal.aborted) {
+        aborted = true;
+        item.status = 'not-started';
+        continue;
+      }
+      try {
+        await raceAbort(putBatchFile(client, files[i], remoteRoot, createdDirs), signal, () => { void closeClient(client); });
+        item.status = 'done';
+        item.note = await syncUploadPermissions(client, files[i].remote, snapshot);
+      } catch (err) {
+        if ((signal && signal.aborted) || (err && err.aborted)) {
+          aborted = true;
+          item.status = 'aborted';
+          item.note = '已取消（收到中止信号）';
+          continue;
+        }
+        item.status = 'failed';
+        item.note = maskSecrets(maskCredentialText(shortErr(err), credential)).slice(0, 200);
+      }
+    }
+    return { ok: true, items, aborted };
+  } catch (err) {
+    if ((signal && signal.aborted) || (err && err.aborted)) {
+      return { ok: false, aborted: true, message: 'SFTP 操作已取消（收到中止信号），未完成。' };
+    }
+    const raw = String((err && err.message) || err);
+    const detail = maskSecrets(maskCredentialText(raw, credential)).slice(0, 600);
+    if (REFUSED_RE.test(raw)) {
+      return { ok: false, refused: true, message: `SFTP 连接被拒绝或认证失败：${detail}` };
+    }
+    return { ok: false, message: `SFTP 操作失败：${detail}` };
+  } finally {
+    await closeClient(client);
+  }
+}
+
+/** 批量单文件写入：先确保父目录存在（递归创建，逐目录去重），再按批准映射 put。 */
+async function putBatchFile(client, file, remoteRoot, createdDirs) {
+  const rel = String(file.rel ?? '');
+  const parentRel = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+  if (parentRel !== '' && !createdDirs.has(parentRel)) {
+    await client.mkdir(joinRemotePath(remoteRoot, parentRel), true);
+    createdDirs.add(parentRel);
+  }
+  await client.put(file.abs, file.remote);
 }

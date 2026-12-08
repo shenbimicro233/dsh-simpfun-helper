@@ -25,8 +25,8 @@ import { registerTasksTools } from './tools/tasks.js';
 import { registerScheduleTools } from './tools/schedule.js';
 
 /**
- * 注入的服务：simpfunCore 由内核发布，其余为工具执行所需（审批门/免审批名单/
- * 登录流/登录页 URL）；web 缝保持使用点探测不进 inject——任一成员缺失会让整行不激活。
+ * 注入的服务：simpfunCore 由内核发布，其余为工具执行所需（登录流/设置/凭据）；approval
+ * 由权限 resolver 经 ctx.get() 按调用探测，缺失时受限处理；web 缝保持使用点探测不进 inject——任一成员缺失会让整行不激活。
  */
 export const inject = [
   'simpfunCore',
@@ -83,7 +83,7 @@ export async function apply(ctx) {
   // SFTP 网关（simpfun_sftp 三层门禁；in-process ssh2-sftp-client，无子进程）。
   await registerSftpTools(ctx, config, deps);
 
-  // 终端/任务队列/计划任务（simpfun_terminal exec 逐次审批；simpfun_tasks/simpfun_schedule 只读；
+  // 终端/任务队列/计划任务（simpfun_terminal exec 按 DSH 权限与实例授权处理；simpfun_tasks/simpfun_schedule 只读；
   // 变更走 simpfun_action 的 schedule_create/schedule_delete/cancel_task/reset_sftp_password）。
   await registerTerminalTools(ctx, config, deps);
   await registerTasksTools(ctx, config, deps);

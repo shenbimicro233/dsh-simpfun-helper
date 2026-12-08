@@ -1,6 +1,7 @@
 /**
  * 在线文档源（简幻欢社区维基 llms.txt 索引 + 单页 Markdown），经 DSH web 缝抓取。
- * web 服务惰性读取（缺失报结构化错误，不影响其余工具）；基地址仅 HTTPS，
+ * web 服务惰性读取（缺失报结构化错误，不影响其余工具）；基地址仅 HTTPS 且支持
+ * 根/目录/索引文件三种形态（末段带扩展名视为索引文件本身，页面取其目录）；
  * 单页路径必须在索引白名单内；刷新失败降级返回缓存并标注 stale/staleReason。
  * 外部 Markdown 只做文本清洗，不执行、不解析链接、不内嵌系统提示词。
  */
@@ -8,8 +9,8 @@
 import { readVolatile } from './config.js';
 import { maskSecrets } from './api-client.js';
 
-/** 默认在线维基基地址（须 HTTPS）。 */
-export const DEFAULT_DOCS_ONLINE_BASE = 'https://legacy.simpdoc.top';
+/** 默认在线维基索引地址（完整 HTTPS URL，即索引文档本身）。 */
+export const DEFAULT_DOCS_ONLINE_INDEX_URL = 'https://legacy.simpdoc.top/llms.txt';
 /** 默认在线缓存有效期（毫秒）。 */
 export const DEFAULT_DOCS_ONLINE_TTL_MS = 24 * 60 * 60 * 1000;
 /** 搜索默认/上限。 */
@@ -41,7 +42,7 @@ const pageCache = new Map();
 /** 页面缓存当前字节数。 */
 let pageCacheBytes = 0;
 
-/** 清空在线文档缓存；可仅清指定 base，省略时清空全部。 */
+/** 清空在线文档缓存；可仅清指定 base（任意合法形态），省略时清空全部。 */
 export function clearOnlineCaches(base) {
   if (base === undefined || base === null) {
     indexCache.clear();
@@ -49,13 +50,25 @@ export function clearOnlineCaches(base) {
     pageCacheBytes = 0;
     return;
   }
-  let normalized = String(base);
+  let source = null;
   try {
-    normalized = normalizeOnlineBase(normalized);
+    source = resolveOnlineSource(String(base));
   } catch {
     // 保留原始串用于前缀比较
   }
-  indexCache.delete(normalized);
+  if (source) {
+    indexCache.delete(source.indexUrl);
+    for (const key of [...pageCache.keys()]) {
+      if (key === source.pageBase || key.startsWith(source.pageBase + '/')) {
+        const entry = pageCache.get(key);
+        if (entry) pageCacheBytes -= entry.bytes || 0;
+        pageCache.delete(key);
+      }
+    }
+    if (pageCacheBytes < 0) pageCacheBytes = 0;
+    return;
+  }
+  const normalized = String(base);
   for (const key of [...pageCache.keys()]) {
     if (key === normalized || key.startsWith(normalized + '/')) {
       const entry = pageCache.get(key);
@@ -88,26 +101,29 @@ function readTtlMs(value) {
   return v > 0 ? v : 0;
 }
 
-/** 归一化并校验在线维基基地址；空值回退默认。 */
-function normalizeOnlineBase(value) {
+/** 校验在线维基索引地址：配置值即索引文档 URL，原样使用、不自动改写、不猜测形态；
+ *  返回 { indexUrl, pageBase }——indexUrl 为配置值本身，pageBase 为其所在目录（单页 llms.mdx 前缀）。 */
+function resolveOnlineSource(value) {
   const raw = typeof value === 'string' ? value.trim() : '';
-  const candidate = raw || DEFAULT_DOCS_ONLINE_BASE;
+  const candidate = raw || DEFAULT_DOCS_ONLINE_INDEX_URL;
   let url;
   try {
     url = new URL(candidate);
   } catch {
-    throw new DocsOnlineError('BASE_INVALID', '在线文档基地址不是合法 URL');
+    throw new DocsOnlineError('BASE_INVALID', '在线维基索引地址不是合法 URL');
   }
   if (url.protocol !== 'https:' || !url.hostname) {
-    throw new DocsOnlineError('BASE_INVALID', '在线文档基地址必须使用 HTTPS');
+    throw new DocsOnlineError('BASE_INVALID', '在线维基索引地址必须使用 HTTPS');
   }
   if (url.username || url.password) {
-    throw new DocsOnlineError('BASE_INVALID', '在线文档基地址不得包含凭据');
+    throw new DocsOnlineError('BASE_INVALID', '在线维基索引地址不得包含凭据');
   }
-  if (url.search || url.hash) {
-    throw new DocsOnlineError('BASE_INVALID', '在线文档基地址不得包含查询参数或锚点');
+  if (candidate.includes('\u0000')) {
+    throw new DocsOnlineError('BASE_INVALID', '在线维基索引地址包含空字节');
   }
-  return url.origin + url.pathname.replace(/\/+$/, '');
+  const dirPart = url.pathname.slice(0, url.pathname.lastIndexOf('/') + 1);
+  const pageBase = url.origin + dirPart.replace(/\/+$/, '');
+  return { indexUrl: candidate, pageBase };
 }
 
 /** 判断是否 DSH web 缝错误（WebError 或 WEB_ 前缀 code）。 */
@@ -260,36 +276,36 @@ export function normalizeIndexPath(value) {
   return raw;
 }
 
-/** 抓取并解析在线索引；TTL 内按 base 命中缓存；刷新失败降级返回缓存并标注 stale/staleReason，仅无缓存时抛错。 */
+/** 抓取并解析在线索引；TTL 内按索引 URL 命中缓存；刷新失败降级返回缓存并标注 stale/staleReason，仅无缓存时抛错。 */
 export async function fetchOnlineIndex(web, cfg, { now, signal } = {}) {
-  const base = normalizeOnlineBase(readDocsToolValue(cfg?.docsOnlineBase, DEFAULT_DOCS_ONLINE_BASE));
+  const source = resolveOnlineSource(readDocsToolValue(cfg?.docsOnlineBase, DEFAULT_DOCS_ONLINE_INDEX_URL));
   const ttl = readTtlMs(readDocsToolValue(cfg?.docsOnlineTtlMs, DEFAULT_DOCS_ONLINE_TTL_MS));
   const at = nowMs(now);
 
   if (ttl > 0) {
-    const cached = indexCache.get(base);
+    const cached = indexCache.get(source.indexUrl);
     if (cached && (at - cached.fetchedAtMs) < ttl) {
       return { ...cached.result, source: 'online' };
     }
   }
 
   try {
-    const response = await webFetchText(web, base + '/llms.txt', { signal });
+    const response = await webFetchText(web, source.indexUrl, { signal });
     const entries = parseOnlineIndex(response.text);
     const result = {
       entries,
       fetchedAt: new Date(at).toISOString(),
       url: response.url,
-      base,
+      base: source.pageBase,
       truncated: response.truncated,
     };
     if (ttl > 0) {
-      indexCache.set(base, { result, fetchedAtMs: at });
+      indexCache.set(source.indexUrl, { result, fetchedAtMs: at });
     }
     return { ...result, source: 'online' };
   } catch (err) {
     const reason = shortOnlineFailureReason(err);
-    const cached = indexCache.get(base);
+    const cached = indexCache.get(source.indexUrl);
     // 失败不删缓存：降级返回旧内容并如实标注，避免一次瞬时失败造成整轮不可用。
     if (cached) {
       return { ...cached.result, source: 'online', stale: true, staleReason: reason };
@@ -487,12 +503,12 @@ function setPageCache(key, result, at, bytes) {
 
 /** 读取一页在线维基 Markdown：先取索引再按白名单请求单页；刷新失败降级返回缓存并标注 stale/staleReason，仅无缓存时抛错。 */
 export async function readOnlineDoc(web, cfg, docId, { now, signal } = {}) {
-  const base = normalizeOnlineBase(readDocsToolValue(cfg?.docsOnlineBase, DEFAULT_DOCS_ONLINE_BASE));
+  const source = resolveOnlineSource(readDocsToolValue(cfg?.docsOnlineBase, DEFAULT_DOCS_ONLINE_INDEX_URL));
   const ttl = readTtlMs(readDocsToolValue(cfg?.docsOnlineTtlMs, DEFAULT_DOCS_ONLINE_TTL_MS));
   const at = nowMs(now);
   const index = await fetchOnlineIndex(web, cfg, { now, signal });
   const resolved = resolveOnlineDocPath(index.entries, docId);
-  const requestUrl = `${base}/llms.mdx/${resolved.path}`;
+  const requestUrl = `${source.pageBase}/llms.mdx/${resolved.path}`;
 
   if (ttl > 0) {
     const cached = pageCache.get(requestUrl);

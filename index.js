@@ -7,7 +7,7 @@
  */
 import Schema from '@deepseek-ai/schemastery';
 import { readVolatile } from './src/config.js';
-import { DEFAULT_DOCS_ONLINE_BASE, DEFAULT_DOCS_ONLINE_TTL_MS } from './src/docs-online.js';
+import { DEFAULT_DOCS_ONLINE_INDEX_URL, DEFAULT_DOCS_ONLINE_TTL_MS } from './src/docs-online.js';
 import { createApiClient } from './src/api-client.js';
 import { readApiTokenRecord } from './src/credentials.js';
 import { createLoginWebBridge } from './src/login-web.js';
@@ -26,11 +26,11 @@ export const inject = ['credentials', 'authorization', 'connection', 'webServer'
 export const Config = Schema.object({
   requestTimeoutMs: Schema.number().default(30000).volatile().description('API 请求超时（毫秒）'),
   checkIntervalMs: Schema.number().default(43200000).volatile().description('凭据周期校验间隔（毫秒，默认 12 小时）'),
-  autoApprovedOperations: Schema.array(Schema.string()).default([]).volatile().description('免审批的变更/SFTP 操作 id（如 power、sftp:write；路径永不入名单）'),
-  sftpBatchMaxFiles: Schema.number().default(50).volatile().description('SFTP 单批文件数上限（预留：in-process 客户端暂按单文件执行）'),
-  sftpBatchMaxMB: Schema.number().default(256).volatile().description('SFTP 单批总大小上限（MB）'),
-  localFileRoots: Schema.array(Schema.string()).default([]).volatile().description('SFTP 上传/下载允许的本地根目录（白名单；空=内置 工作区/桌面/下载；路径经 realpath 解析，防穿越与符号链接）'),
-  docsOnlineBase: Schema.string().default(DEFAULT_DOCS_ONLINE_BASE).volatile().description('简幻欢社区维基基地址（须 HTTPS；文档检索只走在线源）'),
+  autoApprovedOperations: Schema.array(Schema.string()).default([]).volatile().description('受限模式下持久授权的变更/SFTP/终端操作 id（跨会话共享、可撤销；如 power、sftp:write、terminal:exec:12345；路径、命令和单次选择不入名单；DSH 会话审批策略决定能否询问，Full access 由 DSH 权限直通）'),
+  sftpBatchMaxFiles: Schema.number().default(50).volatile().description('受限模式下 SFTP 单批文件数上限；Full access 不受插件额度限制'),
+  sftpBatchMaxMB: Schema.number().default(256).volatile().description('受限模式下 SFTP 单批总大小上限（MB）；Full access 不受插件额度限制'),
+  localFileRoots: Schema.array(Schema.string()).default([]).volatile().description('受限模式下 SFTP 上传/下载允许的本地根目录（空=内置工作区/桌面/下载；Full access 不受插件目录限制；路径经 realpath 解析）'),
+  docsOnlineBase: Schema.string().default(DEFAULT_DOCS_ONLINE_INDEX_URL).volatile().description('在线维基索引文档的完整 HTTPS URL（配置是什么就取什么，不自动改写；单页取其所在目录 llms.mdx；须 HTTPS、不含凭据）'),
   docsOnlineTtlMs: Schema.number().default(DEFAULT_DOCS_ONLINE_TTL_MS).volatile().description('在线索引/页面缓存有效期（毫秒）'),
 });
 

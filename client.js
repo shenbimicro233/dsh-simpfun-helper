@@ -19,6 +19,42 @@ window.__ModuleLoader__.load({
     /** 登录桥接端点（src/login-web.js 内核；表单模式轮询与提交同源相对路径）。 */
     const AUTH_STATE_URL = '/api/simpfun.authstate';
     const AUTH_SUBMIT_URL = '/api/simpfun.auth';
+    /** 终端授权组的实例列表端点（src/ui-routes.js 第六条端点）。 */
+    const INSTANCES_URL = '/api/simpfun.instances';
+    const INSTANCES_TTL_MS = 60000;
+
+    /** 实例列表模块级缓存（60 秒 TTL + 在途去重；刷新按钮强制重取）。 */
+    let instancesCache = { at: 0, data: null };
+    let instancesInFlight = null;
+
+    async function loadInstances(force) {
+      const now = Date.now();
+      if (!force && instancesCache.data && now - instancesCache.at < INSTANCES_TTL_MS) {
+        return instancesCache.data;
+      }
+      if (!force && instancesInFlight) return instancesInFlight;
+      const request = (async () => {
+        try {
+          const res = await fetch(INSTANCES_URL, { headers: { accept: 'application/json' } });
+          const body = await res.json().catch(() => null);
+          if (body && body.ok && Array.isArray(body.instances)) {
+            instancesCache = { at: now, data: { status: 'ready', instances: body.instances } };
+          } else {
+            const reason = body && body.reason === 'auth' ? 'auth' : body && body.reason === 'api' ? 'api' : 'api';
+            instancesCache = { at: now, data: { status: 'unavailable', reason, msg: body && typeof body.msg === 'string' ? body.msg : '' } };
+          }
+        } catch {
+          instancesCache = { at: now, data: { status: 'unavailable', reason: 'network', msg: '' } };
+        }
+        return instancesCache.data;
+      })();
+      instancesInFlight = request;
+      try {
+        return await request;
+      } finally {
+        instancesInFlight = null;
+      }
+    }
 
     const zh = {
       nav: '简幻欢',
@@ -35,11 +71,11 @@ window.__ModuleLoader__.load({
       stateLoading: '读取中…',
       lastChecked: '上次校验',
       never: '—',
-      loginHint: '点击登录在本页展开表单；凭据只提交给本机插件进程完成授权。',
+      loginHint: '终端、文件操作等需登录后使用。',
       loginInProgress: '已有登录流程在等待输入：请在下方表单完成提交。',
       fUsername: '账号（用户名）',
       fPasswd: '密码',
-      submitLogin: '提交并登录',
+      submitLogin: '登录',
       cancelLogin: '取消',
       waitingFlow: '正在等待登录流程就绪…',
       credentialRotation: '检测到凭据已失效：请重新输入账号密码完成轮换。',
@@ -63,21 +99,36 @@ window.__ModuleLoader__.load({
       noChanges: '没有需要保存的修改。',
       badNumber: '数值字段格式不正确：',
       fDocsOnlineBase: '在线维基地址',
-      fDocsOnlineTtlMs: '在线缓存有效期（毫秒）',
-      fRequestTimeoutMs: 'API 超时（毫秒）',
-      fCheckIntervalMs: '凭据校验间隔（毫秒）',
-      fAutoApprovedOperations: '免审批操作 id（逗号分隔）',
+      fDocsOnlineTtlMs: '在线缓存有效期',
+      fRequestTimeoutMs: 'API 超时',
+      fCheckIntervalMs: '登录检查间隔',
+      fAutoApprovedOperations: '免审批操作项',
       fSftpBatchMaxFiles: '单批文件数上限',
       fSftpBatchMaxMB: '单批大小上限（MB）',
       fLocalFileRoots: '本地文件根目录（逗号分隔）',
-      hDocsOnlineBase: '在线社区维基的 HTTPS 基地址；文档检索只使用在线源。',
+      gActionOps: '实例操作（simpfun_action）',
+      gSftpOps: 'SFTP 文件操作（变更类）',
+      gTerminalOps: '终端实例授权',
+      gTerminalEmpty: '暂无实例授权：在终端卡片选择「总是允许」生成；可在此取消勾选撤销。',
+      gExtraOps: '其他自定义 id（保留未知条目，不会被静默清除）',
+      gGrantPlaceholder: '手动添加 id（如 terminal:exec:12345）',
+      gGrantAdd: '添加',
+      gInstRefresh: '刷新列表',
+      gInstLoading: '实例列表获取中…',
+      gInstAuth: '未登录或登录失效，请登录后使用。',
+      gInstApi: '实例列表获取失败：可手动添加 id。',
+      gInstNetwork: '实例列表获取失败（网络不可用）：可手动添加 id。',
+      gInstUnsupported: '当前设置页环境无法获取实例列表：可手动添加 id。',
+      gInstEmpty: '当前账号暂无实例。',
+      gInstStale: '不在当前实例列表（可能已删除）：可取消勾选撤销。',
+      hDocsOnlineBase: '在线维基索引文档地址，默认：https://legacy.simpdoc.top/llms.txt。',
       hDocsOnlineTtlMs: '在线索引与页面缓存时长，单位为毫秒。',
       hRequestTimeoutMs: 'API 请求超时，单位为毫秒；非正数表示不设超时。',
       hCheckIntervalMs: '凭据有效性检查间隔，单位为毫秒；非正数停用周期检查。',
-      hAutoApprovedOperations: '输入操作 id 并用逗号分隔，条目首尾空格会被去除；留空表示不自动批准。路径不会加入名单，上传和下载仍逐次确认。',
-      hSftpBatchMaxFiles: '单次批量传输允许处理的文件数量上限（预留：当前按单文件执行）。',
-      hSftpBatchMaxMB: '单次批量传输允许处理的总大小上限，单位为 MB。',
-      hLocalFileRoots: '上传和下载可访问的本地目录，逗号分隔；留空使用内置的工作区、桌面和下载目录。',
+      hAutoApprovedOperations: '选择对应操作项。',
+      hSftpBatchMaxFiles: '受限模式下单次批量传输允许处理的文件数量上限（单文件计为一项，超出在预检阶段拒绝且远程零写入）；Full access 不受此插件门槛限制。',
+      hSftpBatchMaxMB: '受限模式下单次批量传输允许处理的总大小上限，单位为 MB（单文件同样受限，超出在预检阶段拒绝；下载按远端大小预检并逐字节计数）；Full access 不受此插件门槛限制。',
+      hLocalFileRoots: '受限模式下上传/下载允许访问的本地目录，逗号分隔；留空使用内置工作区、桌面和下载目录。目录外的文件/目录仍可经一次性授权卡上传（仅授权本次，不写入名单）。Full access 不受这些插件目录限制。',
     };
 
     /** 样式 token（带回退：token 改名只降级不破渲染）。 */
@@ -495,26 +546,55 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /** 免审批操作 id 目录（须与宿主 src/actions.js 与 src/sftp-gateway.js 同步，test/client.test.js 校验）。 */
+    const ACTION_GRANT_IDS = ['power', 'traffic_mode', 'set_main_port', 'rename_instance', 'backup_create', 'schedule_create', 'schedule_delete', 'cancel_task', 'reset_sftp_password'];
+    const SFTP_GRANT_IDS = ['sftp:write', 'sftp:edit', 'sftp:mkdir', 'sftp:delete', 'sftp:rename', 'sftp:chmod'];
+    const GRANT_CATALOG = [
+      { key: 'gActionOps', ids: ACTION_GRANT_IDS },
+      { key: 'gSftpOps', ids: SFTP_GRANT_IDS },
+    ];
+    const TERMINAL_GRANT_PREFIX = 'terminal:exec:';
+    const GRANT_ZH = {
+      power: '电源/开关机',
+      traffic_mode: '流量模式',
+      set_main_port: '端口分配',
+      rename_instance: '实例改名',
+      backup_create: '创建备份',
+      schedule_create: '创建计划任务',
+      schedule_delete: '删除计划任务',
+      cancel_task: '取消运行中任务',
+      reset_sftp_password: '重置 SFTP 密码',
+      'sftp:write': '写远程文件',
+      'sftp:edit': '编辑远程文件',
+      'sftp:mkdir': '创建远程目录',
+      'sftp:delete': '删除远程文件/目录',
+      'sftp:rename': '重命名远程文件',
+      'sftp:chmod': '修改远程权限',
+    };
+
     /** 配置字段定义（顺序即表单顺序）。 */
     const FIELD_DEFS = [
       { key: 'docsOnlineBase', label: 'fDocsOnlineBase', help: 'hDocsOnlineBase', kind: 'text' },
       { key: 'docsOnlineTtlMs', label: 'fDocsOnlineTtlMs', help: 'hDocsOnlineTtlMs', kind: 'number' },
       { key: 'requestTimeoutMs', label: 'fRequestTimeoutMs', help: 'hRequestTimeoutMs', kind: 'number' },
       { key: 'checkIntervalMs', label: 'fCheckIntervalMs', help: 'hCheckIntervalMs', kind: 'number' },
-      { key: 'autoApprovedOperations', label: 'fAutoApprovedOperations', help: 'hAutoApprovedOperations', kind: 'list' },
+      { key: 'autoApprovedOperations', label: 'fAutoApprovedOperations', help: 'hAutoApprovedOperations', kind: 'multi' },
       { key: 'sftpBatchMaxFiles', label: 'fSftpBatchMaxFiles', help: 'hSftpBatchMaxFiles', kind: 'number' },
       { key: 'sftpBatchMaxMB', label: 'fSftpBatchMaxMB', help: 'hSftpBatchMaxMB', kind: 'number' },
       { key: 'localFileRoots', label: 'fLocalFileRoots', help: 'hLocalFileRoots', kind: 'list' },
     ];
 
-    /** 把快照 value 转为草稿（数字→字符串、数组→逗号串）。 */
+    /** 把快照 value 转为草稿（数字→字符串、数组→逗号串、免审批名单→数组）。 */
     function draftFromValue(value) {
       const draft = {};
       for (const def of FIELD_DEFS) {
         const v = value ? value[def.key] : undefined;
         if (def.kind === 'number') draft[def.key] = v === undefined || v === null ? '' : String(v);
         else if (def.kind === 'list') draft[def.key] = Array.isArray(v) ? v.join(',') : '';
-        else if (def.kind === 'bool') draft[def.key] = !!v;
+        else if (def.kind === 'multi') {
+          draft[def.key] = Array.isArray(v) ? v.map(String) : [];
+          draft[`${def.key}:add`] = '';
+        } else if (def.kind === 'bool') draft[def.key] = !!v;
         else draft[def.key] = v === undefined || v === null ? '' : String(v);
       }
       return draft;
@@ -535,6 +615,11 @@ window.__ModuleLoader__.load({
           const list = String(draft[def.key] || '').split(',').map((s) => s.trim()).filter(Boolean);
           const same = Array.isArray(old) && list.length === old.length && list.every((x, i) => x === old[i]);
           if (!same) ops.push({ op: 'set', path: [def.key], value: list });
+        } else if (def.kind === 'multi') {
+          const raw = Array.isArray(draft[def.key]) ? draft[def.key].map(String) : [];
+          const next = [...new Set(raw.map((s) => s.trim()).filter(Boolean))];
+          const same = Array.isArray(old) && next.length === old.length && next.every((x, i) => x === old[i]);
+          if (!same) ops.push({ op: 'set', path: [def.key], value: next });
         } else if (def.kind === 'bool') {
           if (!!draft[def.key] !== !!old) ops.push({ op: 'set', path: [def.key], value: !!draft[def.key] });
         } else if (def.kind === 'select') {
@@ -627,13 +712,39 @@ window.__ModuleLoader__.load({
               const current = prev[def.key];
               const base = baseDraft[def.key];
               const dirty = def.kind === 'bool' ? !!current !== !!base : String(current ?? '') !== String(base ?? '');
-              if (dirty) next[def.key] = current;
+              // 草稿未初始化出该键（undefined）不是用户改动，不保留。
+              if (dirty && current !== undefined) next[def.key] = current;
+              // multi 的手动添加输入是本地 UI 状态，快照刷新不丢。
+              if (def.kind === 'multi') {
+                next[`${def.key}:add`] = typeof prev[`${def.key}:add`] === 'string' ? prev[`${def.key}:add`] : '';
+              }
             }
           }
           return next;
         });
         setDraftBase(value);
       }, [value]);
+
+      // 终端授权组：挂载即取一次实例列表（TTL 缓存去重；无 fetch 环境降级为手动添加）。
+      const [instances, setInstances] = useState({ status: 'idle', instances: [], reason: '', msg: '' });
+      useEffect(() => {
+        if (typeof fetch !== 'function') {
+          setInstances({ status: 'unavailable', instances: [], reason: 'unsupported', msg: '' });
+          return undefined;
+        }
+        let active = true;
+        void loadInstances(false).then((data) => {
+          if (active) setInstances(data);
+        });
+        return () => {
+          active = false;
+        };
+      }, []);
+
+      async function onRefreshInstances() {
+        setInstances({ status: 'loading', instances: [], reason: '', msg: '' });
+        setInstances(await loadInstances(true));
+      }
 
       if (formState.status === 'service-unavailable') {
         return h('div', { style: cardStyle },
@@ -727,6 +838,112 @@ window.__ModuleLoader__.load({
               h('p', { style: hintStyle }, t(def.help)),
             );
           }
+          if (def.kind === 'multi') {
+            const addKey = `${def.key}:add`;
+            const list = Array.isArray(draft && draft[def.key]) ? draft[def.key] : [];
+            const addValue = draft ? String(draft[addKey] ?? '') : '';
+            const toggleGrant = (id) => {
+              updateDraft({
+                [def.key]: list.includes(id) ? list.filter((entry) => entry !== id) : [...list, id],
+              });
+            };
+            const addGrant = () => {
+              const raw = addValue.trim();
+              if (!raw) return;
+              updateDraft(list.includes(raw)
+                ? { [addKey]: '' }
+                : { [def.key]: [...list, raw], [addKey]: '' });
+            };
+            const grantCheckbox = (id, note) => h('label', {
+              key: id,
+              style: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: TOKEN.text },
+            },
+            h('input', {
+              type: 'checkbox',
+              checked: list.includes(id),
+              disabled: !writable || anyBusy,
+              onChange: () => toggleGrant(id),
+            }),
+            h('span', null, id),
+            (note ?? GRANT_ZH[id]) ? h('span', { style: { color: TOKEN.text3 } }, note ?? GRANT_ZH[id]) : null,
+            );
+            const terminalEntries = list.filter((id) => id.startsWith(TERMINAL_GRANT_PREFIX));
+            const extraEntries = list.filter((id) => !GRANT_CATALOG.some((group) => group.ids.includes(id))
+              && !id.startsWith(TERMINAL_GRANT_PREFIX));
+            const fetchedInstances = instances.status === 'ready' ? instances.instances : [];
+            const fetchedGrantIds = new Set(fetchedInstances.map((ins) => `terminal:exec:${ins.id}`));
+            const draftOnlyTerminal = terminalEntries.filter((id) => !fetchedGrantIds.has(id));
+            const terminalHint = instances.status === 'ready'
+              ? (fetchedInstances.length ? null : t('gInstEmpty'))
+              : instances.status === 'loading' ? t('gInstLoading')
+                : instances.status === 'unavailable'
+                  ? (instances.reason === 'auth' ? t('gInstAuth')
+                    : instances.reason === 'network' ? t('gInstNetwork')
+                      : instances.reason === 'unsupported' ? t('gInstUnsupported')
+                        : t('gInstApi') + (instances.msg ? `（${instances.msg}）` : ''))
+                  : null;
+            const addDisabled = !writable || anyBusy || addValue.trim() === '';
+            return h('div', { key: def.key, style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+              label,
+              ...GRANT_CATALOG.map((group) => h('div', { key: group.key, style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+                h('p', { style: { ...hintStyle, fontWeight: 600 } }, t(group.key)),
+                h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
+                  group.ids.map((id) => grantCheckbox(id)),
+                ),
+              )),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+                h('div', { style: rowStyle },
+                  h('p', { style: { ...hintStyle, fontWeight: 600 } }, t('gTerminalOps')),
+                  h('button', {
+                    type: 'button',
+                    style: { ...primaryButton, padding: '2px 10px', fontSize: 12 },
+                    disabled: !writable || anyBusy || instances.status === 'loading' || typeof fetch !== 'function',
+                    onClick: () => void onRefreshInstances(),
+                  }, t('gInstRefresh')),
+                ),
+                instances.status === 'ready' && fetchedInstances.length
+                  ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
+                    fetchedInstances.map((ins) => grantCheckbox(`terminal:exec:${ins.id}`, ins.name || null)))
+                  : null,
+                draftOnlyTerminal.length
+                  ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
+                    draftOnlyTerminal.map((id) => grantCheckbox(id, instances.status === 'ready' ? t('gInstStale') : null)))
+                  : null,
+                !terminalEntries.length && !fetchedInstances.length && terminalHint
+                  ? h('p', { style: hintStyle }, terminalHint)
+                  : null,
+                terminalEntries.length && terminalHint
+                  ? h('p', { style: hintStyle }, terminalHint)
+                  : null,
+                terminalEntries.length && !terminalHint && !fetchedInstances.length
+                  ? h('p', { style: hintStyle }, t('gTerminalEmpty'))
+                  : null,
+              ),
+              extraEntries.length ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+                h('p', { style: { ...hintStyle, fontWeight: 600 } }, t('gExtraOps')),
+                h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
+                  extraEntries.map((id) => grantCheckbox(id)),
+                ),
+              ) : null,
+              h('div', { style: rowStyle },
+                h('input', {
+                  style: { ...inputStyle, flex: 1, minWidth: 0 },
+                  type: 'text',
+                  placeholder: t('gGrantPlaceholder'),
+                  value: addValue,
+                  disabled: !writable || anyBusy,
+                  onChange: (e) => updateDraft({ [addKey]: e.target.value }),
+                }),
+                h('button', {
+                  type: 'button',
+                  style: { ...primaryButton, padding: '4px 12px' },
+                  disabled: addDisabled,
+                  onClick: addGrant,
+                }, t('gGrantAdd')),
+              ),
+              h('p', { style: hintStyle }, t(def.help)),
+            );
+          }
           return h('div', { key: def.key, style: { display: 'flex', flexDirection: 'column', gap: 4 } },
             label,
             h('input', {
@@ -776,6 +993,6 @@ window.__ModuleLoader__.load({
       ));
     }
 
-    return { inject, apply };
+    return { inject, apply, grantCatalog: { action: ACTION_GRANT_IDS, sftp: SFTP_GRANT_IDS } };
   },
 });

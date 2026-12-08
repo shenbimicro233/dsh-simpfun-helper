@@ -1,12 +1,14 @@
 /**
  * 设置页 tab 的 Host 侧 JSON 端点（connection.fetch 精确路由；设置页 client.js 以
  * 同源相对路径 /api/simpfun.* 调用，浏览器会话自动携带认证）。
- * 五条端点：status/login/logout/authstate/auth，全部 buffered JSON；
+ * 六条端点：status/login/logout/authstate/auth/instances，全部 buffered JSON；
  * 异常兜底为固定 500 文案，不落请求体与错误细节，永不含 token/凭据。
  */
 
 import { authState } from './auth-state.js';
 import { API_TOKEN_KEY, deleteApiToken, deleteSftpRecords } from './credentials.js';
+import { normalizeResult } from './normalize.js';
+import { maskSecrets } from './api-client.js';
 
 /** 端点路径（/api 前缀带前导斜杠）。 */
 const ENDPOINT_STATUS = '/api/simpfun.status';
@@ -14,6 +16,11 @@ const ENDPOINT_LOGIN = '/api/simpfun.login';
 const ENDPOINT_LOGOUT = '/api/simpfun.logout';
 const ENDPOINT_AUTHSTATE = '/api/simpfun.authstate';
 const ENDPOINT_AUTH = '/api/simpfun.auth';
+const ENDPOINT_INSTANCES = '/api/simpfun.instances';
+
+/** 实例列表缓存 TTL 与上限。 */
+const INSTANCES_TTL_MS = 60000;
+const INSTANCES_MAX = 50;
 
 /** 统一 JSON Response（no-store）。 */
 function jsonResponse(obj, status = 200) {
@@ -170,8 +177,60 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
     return JSON.parse(raw);
   }
 
-  /** 五条端点注册（每条独立兜底 500）。 */
+  /** 实例列表进程内缓存（随本次 Host 激活存续；设置页反复渲染不重复打接口）。 */
+  let instancesCache = { at: 0, payload: null };
+
+  /** GET instances：登录态守卫 + /api/ins/list 最小投影（id/name/state；无凭据、无原始报文）。 */
+  async function serveInstances() {
+    const state = await authState(ctx);
+    if (state.state === 'absent' || state.state === 'invalid') {
+      return { ok: false, reason: 'auth' };
+    }
+    const now = Date.now();
+    if (instancesCache.payload && now - instancesCache.at < INSTANCES_TTL_MS) {
+      return instancesCache.payload;
+    }
+    const api = deps && deps.api;
+    if (!api || typeof api.get !== 'function') {
+      return { ok: false, reason: 'internal', msg: '插件内部错误：API 客户端未注入。' };
+    }
+    const result = normalizeResult(await api.get('/api/ins/list'));
+    if (!result.ok) {
+      const bounded = maskSecrets(typeof result.msg === 'string' ? result.msg : String(result.msg ?? '')).slice(0, 200);
+      return { ok: false, reason: 'api', status: result.status ?? null, msg: bounded };
+    }
+    const envelope = result.data;
+    const raw = Array.isArray(envelope?.list) ? envelope.list
+      : (envelope && typeof envelope === 'object' && Array.isArray(envelope.data?.list)) ? envelope.data.list : [];
+    const instances = [];
+    for (const ins of raw.slice(0, INSTANCES_MAX)) {
+      const id = ins && ins.id != null ? String(ins.id) : '';
+      if (!/^\d{1,16}$/.test(id)) continue;
+      instances.push({
+        id,
+        name: ins && typeof ins.name === 'string' ? ins.name : '',
+        state: ins && ins.state != null ? ins.state : null,
+      });
+    }
+    const payload = { ok: true, instances, fetchedAt: new Date().toISOString() };
+    instancesCache = { at: now, payload };
+    return payload;
+  }
+
+  /** 六条端点注册（每条独立兜底 500）。 */
   const disposers = [
+    ctx.connection.fetch.register({
+      path: ENDPOINT_INSTANCES,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      async fetch() {
+        try {
+          return jsonResponse(await serveInstances());
+        } catch {
+          return jsonResponse(INTERNAL_ERROR_PAYLOAD, 500);
+        }
+      },
+    }),
     ctx.connection.fetch.register({
       path: ENDPOINT_STATUS,
       methods: ['GET'],

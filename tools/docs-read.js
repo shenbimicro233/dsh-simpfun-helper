@@ -7,7 +7,7 @@
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { windowLines, WINDOW_MAX_CHARS } from '../src/read-format.js';
 import {
-  DEFAULT_DOCS_ONLINE_BASE,
+  DEFAULT_DOCS_ONLINE_INDEX_URL,
   DEFAULT_DOCS_ONLINE_TTL_MS,
   readDocsToolValue,
   readOnlineDoc,
@@ -58,7 +58,7 @@ function renderOnlineRead(page, args) {
 export function docsReadTool(deps) {
   const resolveWeb = () => readDocsToolValue(deps?.readWeb, undefined);
   const readConfig = () => ({
-    docsOnlineBase: readDocsToolValue(deps?.docsOnlineBase, DEFAULT_DOCS_ONLINE_BASE),
+    docsOnlineBase: readDocsToolValue(deps?.docsOnlineBase, DEFAULT_DOCS_ONLINE_INDEX_URL),
     docsOnlineTtlMs: readDocsToolValue(deps?.docsOnlineTtlMs, DEFAULT_DOCS_ONLINE_TTL_MS),
   });
 
