@@ -30,6 +30,12 @@
         - id: preset-tools
           name: 'dsh-simpfun-helper/preset-tools'
           config: {}
+        # 后台任务栈随预设组合提供：job_output/job_list/job_kill 与完成通知
+        # 仅对简幻欢助手预设的会话可见；未选该预设时插件按现状同步降级。
+        - id: jobs
+          name: '@deepseek-ai/dsh-jobs-local'
+        - id: tool-jobs
+          name: '@deepseek-ai/dsh-tool-jobs'
         - id: compaction
           name: cordis:group
           group: true
