@@ -486,7 +486,7 @@ export function isConcurrencySafeSftp(args) {
   return Boolean(args && (args.operation === 'upload' || args.operation === 'download'));
 }
 
-/** SFTP 执行段（同步与后台共用）：连接并执行，拒绝时刷新凭据重试一次；onProgress/onItem 供后台落环。 */
+/** SFTP 执行段（同步与后台共用）：连接并执行，拒绝时刷新凭据重试一次；返回 {ok,text}，后台据其映射终态。 */
 export async function executeSftpWork(ctx, config, deps, prepared, signal, hooks = {}) {
   const { operation, instanceId, check, credential, permissionNote, persistNote, audit, clientFactory } = prepared;
   const onProgress = typeof hooks.onProgress === 'function' ? hooks.onProgress : null;
@@ -521,14 +521,14 @@ export async function executeSftpWork(ctx, config, deps, prepared, signal, hooks
     }
     const refreshed = await getSftpCredential(ctx, config, deps, instanceId, signal);
     if (signal && signal.aborted) {
-      return 'SFTP 操作已取消（收到中止信号），未建立连接。';
+      return { ok: false, aborted: true, text: 'SFTP 操作已取消（收到中止信号），未建立连接。' };
     }
     if (!refreshed.ok) {
       const lines = [renderSftpCredentialFailure(refreshed)];
       if (persistNote) lines.push(persistNote);
       lines.push(`${permissionNote}；执行结果：失败（凭据刷新失败）。`);
       lines.push(audit);
-      return lines.join('\n');
+      return { ok: false, text: lines.join('\n') };
     }
     result = await runWith(refreshed);
     if (result && result.refused) {
@@ -538,7 +538,7 @@ export async function executeSftpWork(ctx, config, deps, prepared, signal, hooks
       if (persistNote) lines.push(persistNote);
       lines.push(`${permissionNote}；执行结果：失败（重试后仍被拒绝）。`);
       lines.push(audit);
-      return lines.join('\n');
+      return { ok: false, text: lines.join('\n') };
     }
   }
   const body = result.ok
@@ -556,7 +556,7 @@ export async function executeSftpWork(ctx, config, deps, prepared, signal, hooks
   if (persistNote) lines.push(persistNote);
   lines.push(result.ok && !check.batch ? `${permissionNote}；执行结果：成功。` : result.ok ? `${permissionNote}。` : `${permissionNote}；执行结果：失败。`);
   lines.push(audit);
-  return lines.join('\n');
+  return { ok: result.ok === true, text: lines.join('\n') };
 }
 
 /** 渲染 SFTP 执行失败结果（入口文本已经 runSftpOperation 脱敏+有界）。 */
@@ -867,13 +867,10 @@ export async function executeSftp(ctx, config, deps, args, exec = {}) {
       const started = startSftpBackgroundJob(jobs, {
         label: buildJobLabel(operation, instanceId, check),
         pool,
-        execute: async ({ signal, updateProgress, append }) => {
-          const text = await executeSftpWork(ctx, config, deps, prepared, signal, {
-            onProgress: updateProgress,
-            onItem: append,
-          });
-          return { ok: true, text };
-        },
+        execute: async ({ signal, updateProgress, append }) => executeSftpWork(ctx, config, deps, prepared, signal, {
+          onProgress: updateProgress,
+          onItem: append,
+        }),
       }, exec);
       if (started.ok) {
         return `SFTP 操作已转入后台：任务 ${started.jobId}（可用 job_output 读取、job_list 查看、job_kill 取消；完成时自动通知）。`;
@@ -881,5 +878,6 @@ export async function executeSftp(ctx, config, deps, args, exec = {}) {
       degradeNote = '后台任务服务不可用，已同步执行。\n';
     }
   }
-  return degradeNote + await executeSftpWork(ctx, config, deps, prepared, exec && exec.signal);
+  const workResult = await executeSftpWork(ctx, config, deps, prepared, exec && exec.signal);
+  return degradeNote + workResult.text;
 }

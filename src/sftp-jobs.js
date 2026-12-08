@@ -136,7 +136,7 @@ function startBackgroundJob(jobs, prepared, exec, kind, onProgress, pool) {
           return { status: 'killed', detail: killedDetail(cancelReason), result: bounded(partial, BACKGROUND_OUTPUT_LIMIT_BYTES) };
         }
         if (result && typeof result === 'object' && result.ok === false) {
-          const message = bounded(result.message, BACKGROUND_OUTPUT_LIMIT_BYTES);
+          const message = bounded(result.message ?? result.text, BACKGROUND_OUTPUT_LIMIT_BYTES);
           return { status: 'failed', detail: message, result: message };
         }
         const text = result && typeof result === 'object' ? (result.text ?? result.message ?? '') : String(result ?? '');

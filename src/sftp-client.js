@@ -444,7 +444,14 @@ async function runClientOperation(client, spec) {
             return boundText(`远端 ${remote} 已存在等长文件（${formatSize(localSize)}），按续传语义跳过上传。\n${syncNote}`);
           }
           if (remoteInfo.size < localSize) {
-            await client.append(createReadStream(local, { start: remoteInfo.size }), remote);
+            const resumeNote = `（续传自 ${formatSize(remoteInfo.size)}）`;
+            if (progress) progress.line(`上传 ${formatSize(remoteInfo.size)}/${formatSize(localSize)}${resumeNote}`, true);
+            const source = createReadStream(local, { start: remoteInfo.size });
+            const counted = progress
+              ? source.pipe(new CountTransform((sent) => progress.line(`上传 ${formatSize(remoteInfo.size + sent)}/${formatSize(localSize)}${resumeNote}`)))
+              : source;
+            await client.append(counted, remote);
+            if (progress) progress.line(`上传 ${formatSize(localSize)}/${formatSize(localSize)}${resumeNote}`, true);
             const syncNote = await syncUploadPermissions(client, remote, snapshot);
             return boundText(`已续传 ${local} → ${remote}（追加 ${formatSize(localSize - remoteInfo.size)}）。\n${syncNote}`);
           }
