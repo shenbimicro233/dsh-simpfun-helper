@@ -15,6 +15,8 @@ import { assertInstanceId, checkLocalPath, resolveLocalPath, sanitizeApprovalTex
 import { permissionSourceText, resolveSandboxWritableRoots, resolveSimpfunPermissions } from './permissions.js';
 import { persistOperationGrant } from './permission-preferences.js';
 import { formatBytes } from './read-format.js';
+import { createTransferPool } from './transfer-pool.js';
+import { probeJobs, startSftpBackgroundJob } from './sftp-jobs.js';
 import {
   assertTransferQuota,
   buildUploadPreview,
@@ -26,6 +28,27 @@ import {
 
 /** SFTP 凭据缓存 TTL（默认 24 小时）。 */
 export const SFTP_TTL_MS = 24 * 3600 * 1000;
+
+/** 传输并发池：预设内共享（测试经 deps.sftpTransferPool 注入隔离实例）。 */
+let sharedTransferPool = null;
+
+/** 取传输并发池：deps 注入优先，否则模块级单例（默认上限 2）。 */
+function resolveTransferPool(deps) {
+  const injected = deps && deps.sftpTransferPool;
+  if (injected) return injected;
+  if (!sharedTransferPool) sharedTransferPool = createTransferPool(2);
+  return sharedTransferPool;
+}
+
+/** 每次后台任务启动前读取并发上限快照应用到池；配置不可读时沿用池当前上限。 */
+function applyTransferPoolMax(config, pool) {
+  try {
+    const snapshot = readVolatile(config && config.sftpMaxConcurrentTransfers);
+    if (Number.isFinite(snapshot) && snapshot >= 1) pool.setMax(snapshot);
+  } catch {
+    // 配置不可读：沿用池当前上限
+  }
+}
 
 /** simpfun_sftp 支持的操作 id（免审批名单粒度为 sftp:<operation>）。 */
 export const SFTP_OPERATION_IDS = ['list', 'read', 'stat', 'write', 'edit', 'mkdir', 'delete', 'rename', 'chmod', 'upload', 'download', 'archive', 'unarchive'];
@@ -78,11 +101,28 @@ function toQuad(value) {
   return { ip: value.ip, port: String(value.port), user_name: value.user_name, password: value.password };
 }
 
-/** 获取指定实例的 SFTP 凭据（懒获取 + TTL 缓存）；四元组永不进入任何错误文案。 */
-export async function getSftpCredential(ctx, config, deps, instanceId, signal) {
+/** 各实例进行中的凭据获取请求（settle 后移除；并发调用共享同一次请求）。 */
+const sftpCredentialInFlight = new Map();
+
+/** 获取指定实例的 SFTP 凭据（懒获取 + TTL 缓存 + 单飞去重）；四元组永不进入任何错误文案。 */
+export function getSftpCredential(ctx, config, deps, instanceId, signal) {
   if (signal?.aborted) {
-    return { ok: false, kind: 'aborted', msg: 'SFTP 凭据获取已取消，操作未执行。' };
+    return Promise.resolve({ ok: false, kind: 'aborted', msg: 'SFTP 凭据获取已取消，操作未执行。' });
   }
+  const key = String(instanceId);
+  const existing = sftpCredentialInFlight.get(key);
+  if (existing) return existing;
+  const task = fetchSftpCredential(ctx, config, deps, instanceId, signal);
+  sftpCredentialInFlight.set(key, task);
+  const clear = () => {
+    if (sftpCredentialInFlight.get(key) === task) sftpCredentialInFlight.delete(key);
+  };
+  task.then(clear, clear);
+  return task;
+}
+
+/** 单次凭据获取流程：读缓存 → 过期则请求 API → 写缓存。 */
+async function fetchSftpCredential(ctx, config, deps, instanceId, signal) {
   let failureStage = '读取本地 SFTP 凭据缓存';
   try {
     const record = await readSftpRecord(ctx, instanceId);
@@ -368,14 +408,14 @@ async function validateOperationArgs(operation, args) {
       if (typeof args.localPath !== 'string' || args.localPath.trim() === '') {
         return { ok: false, message: 'upload 需要参数 localPath（本地文件路径）' };
       }
-      return { ok: true, remote, local: args.localPath };
+      return { ok: true, remote, local: args.localPath, resume: args.resume === true };
     }
     case 'download': {
       if (remote === undefined) return needRemote();
       if (typeof args.localPath !== 'string' || args.localPath.trim() === '') {
         return { ok: false, message: 'download 需要参数 localPath（本地保存路径）' };
       }
-      return { ok: true, remote, local: args.localPath };
+      return { ok: true, remote, local: args.localPath, resume: args.resume === true };
     }
     case 'archive': {
       if (remote === undefined) return needRemote();
@@ -407,7 +447,7 @@ async function validateOperationArgs(operation, args) {
 }
 
 /** 执行单个 SFTP 操作（in-process ssh2-sftp-client；假定凭据已就绪）。 */
-async function runOperation({ operation, check, credential, exec, clientFactory }) {
+async function runOperation({ operation, check, credential, signal, clientFactory, onProgress }) {
   return runSftpOperation({
     operation,
     remote: check.remote,
@@ -415,6 +455,8 @@ async function runOperation({ operation, check, credential, exec, clientFactory 
     local: check.local,
     content: check.content,
     sizeMB: check.sizeMB,
+    sizeBytes: check.sizeBytes,
+    resume: check.resume === true,
     validateLocalWrite: check.validateLocalWrite,
     maxBytes: check.maxBytes,
     mode: check.mode,
@@ -422,9 +464,99 @@ async function runOperation({ operation, check, credential, exec, clientFactory 
     newString: check.newString,
     replaceAll: check.replaceAll,
     credential,
-    signal: exec && exec.signal,
+    signal,
     clientFactory,
+    onProgress,
   });
+}
+
+/** 后台任务 label：单行描述操作源/目标（路径不含凭据；适配器再做脱敏截断）。 */
+function buildJobLabel(operation, instanceId, check) {
+  if (operation === 'upload') {
+    return `upload ${String(check.local ?? '')} → ${instanceId}:${check.remote}`;
+  }
+  if (operation === 'download') {
+    return `download ${check.remote} → ${String(check.local ?? '')}`;
+  }
+  return `${OPERATIONS[operation].label} ${check.remote}`;
+}
+
+/** upload/download 可并行；其余操作保持独占。 */
+export function isConcurrencySafeSftp(args) {
+  return Boolean(args && (args.operation === 'upload' || args.operation === 'download'));
+}
+
+/** SFTP 执行段（同步与后台共用）：连接并执行，拒绝时刷新凭据重试一次；onProgress/onItem 供后台落环。 */
+export async function executeSftpWork(ctx, config, deps, prepared, signal, hooks = {}) {
+  const { operation, instanceId, check, credential, permissionNote, persistNote, audit, clientFactory } = prepared;
+  const onProgress = typeof hooks.onProgress === 'function' ? hooks.onProgress : null;
+  const onItem = typeof hooks.onItem === 'function' ? hooks.onItem : null;
+  const executableFiles = check.executable ?? check.batch?.files;
+  const runWith = (cred) => (check.batch
+    ? runSftpBatchUpload({
+      files: executableFiles,
+      remoteRoot: check.remote,
+      credential: cred,
+      signal,
+      clientFactory,
+      resume: check.resume === true,
+      onProgress,
+      onItem,
+    })
+    : runOperation({
+      operation,
+      check,
+      credential: cred,
+      signal,
+      clientFactory,
+      onProgress,
+    }));
+  let result = await runWith(credential);
+  if (result && result.refused) {
+    if (onProgress) onProgress('连接被拒，正在刷新凭据并重试…');
+    try {
+      await ctx.credentials.deleteRecord(sftpKey(instanceId));
+    } catch {
+      // 删除失败不阻断：继续重取
+    }
+    const refreshed = await getSftpCredential(ctx, config, deps, instanceId, signal);
+    if (signal && signal.aborted) {
+      return 'SFTP 操作已取消（收到中止信号），未建立连接。';
+    }
+    if (!refreshed.ok) {
+      const lines = [renderSftpCredentialFailure(refreshed)];
+      if (persistNote) lines.push(persistNote);
+      lines.push(`${permissionNote}；执行结果：失败（凭据刷新失败）。`);
+      lines.push(audit);
+      return lines.join('\n');
+    }
+    result = await runWith(refreshed);
+    if (result && result.refused) {
+      const lines = [
+        '连接被拒绝：已强制刷新凭据并重试一次仍失败。可能是实例未开机、端口未放行或平台已轮换凭据，请稍后重试或到简幻欢官方面板确认。',
+      ];
+      if (persistNote) lines.push(persistNote);
+      lines.push(`${permissionNote}；执行结果：失败（重试后仍被拒绝）。`);
+      lines.push(audit);
+      return lines.join('\n');
+    }
+  }
+  const body = result.ok
+    ? (check.batch && Array.isArray(result.items)
+      ? renderBatchUploadOutcome({
+        items: result.items,
+        preview: check.batch,
+        aborted: result.aborted === true,
+        changedSources: check.changedSources,
+        unconfirmed: check.unconfirmed,
+      })
+      : result.text)
+    : renderSftpFailure(result);
+  const lines = [body];
+  if (persistNote) lines.push(persistNote);
+  lines.push(result.ok && !check.batch ? `${permissionNote}；执行结果：成功。` : result.ok ? `${permissionNote}。` : `${permissionNote}；执行结果：失败。`);
+  lines.push(audit);
+  return lines.join('\n');
 }
 
 /** 渲染 SFTP 执行失败结果（入口文本已经 runSftpOperation 脱敏+有界）。 */
@@ -710,65 +842,44 @@ export async function executeSftp(ctx, config, deps, args, exec = {}) {
   const audit = check.batch
     ? `已执行操作：sftp:upload（批量 ${executableFiles.length} 项，实例 ${instanceId}）`
     : `已执行操作：sftp:${operation}（实例 ${instanceId}）`;
-  const runWith = (cred) => (check.batch
-    ? runSftpBatchUpload({
-      files: executableFiles,
-      remoteRoot: check.remote,
-      credential: cred,
-      signal: exec && exec.signal,
-      clientFactory: deps && deps.sftpClientFactory,
-    })
-    : runOperation({
-      operation,
-      check,
-      credential: cred,
-      exec,
-      clientFactory: deps && deps.sftpClientFactory,
-    }));
-  let result = await runWith(credential);
-  if (result && result.refused) {
-    try {
-      await ctx.credentials.deleteRecord(sftpKey(instanceId));
-    } catch {
-      // 删除失败不阻断：继续重取
-    }
-    const refreshed = await getSftpCredential(ctx, config, deps, instanceId, exec && exec.signal);
-    if (exec && exec.signal && exec.signal.aborted) {
-      return 'SFTP 操作已取消（收到中止信号），未建立连接。';
-    }
-    if (!refreshed.ok) {
-      const lines = [renderSftpCredentialFailure(refreshed)];
-      if (persistNote) lines.push(persistNote);
-      lines.push(`${permissionNote}；执行结果：失败（凭据刷新失败）。`);
-      lines.push(audit);
-      return lines.join('\n');
-    }
-    result = await runWith(refreshed);
-    if (result && result.refused) {
-      const lines = [
-        '连接被拒绝：已强制刷新凭据并重试一次仍失败。可能是实例未开机、端口未放行或平台已轮换凭据，请稍后重试或到简幻欢官方面板确认。',
-      ];
-      if (persistNote) lines.push(persistNote);
-      lines.push(`${permissionNote}；执行结果：失败（重试后仍被拒绝）。`);
-      lines.push(audit);
-      return lines.join('\n');
+  const prepared = {
+    operation,
+    instanceId,
+    check,
+    credential,
+    clientFactory: deps && deps.sftpClientFactory,
+    permissionNote,
+    persistNote,
+    audit,
+  };
+
+  const wantBackground = !args || args.background !== false;
+  let degradeNote = '';
+  if (wantBackground) {
+    const jobs = probeJobs(ctx);
+    if (!jobs) {
+      degradeNote = '后台任务服务不可用，已同步执行。\n';
+    } else if (!(exec && exec.agent)) {
+      degradeNote = '后台任务不可用：当前调用没有归属会话，已同步执行。\n';
+    } else {
+      const pool = resolveTransferPool(deps);
+      applyTransferPoolMax(config, pool);
+      const started = startSftpBackgroundJob(jobs, {
+        label: buildJobLabel(operation, instanceId, check),
+        pool,
+        execute: async ({ signal, updateProgress, append }) => {
+          const text = await executeSftpWork(ctx, config, deps, prepared, signal, {
+            onProgress: updateProgress,
+            onItem: append,
+          });
+          return { ok: true, text };
+        },
+      }, exec);
+      if (started.ok) {
+        return `SFTP 操作已转入后台：任务 ${started.jobId}（可用 job_output 读取、job_list 查看、job_kill 取消；完成时自动通知）。`;
+      }
+      degradeNote = '后台任务服务不可用，已同步执行。\n';
     }
   }
-  const body = result.ok
-    ? (check.batch && Array.isArray(result.items)
-      ? renderBatchUploadOutcome({
-        items: result.items,
-        preview: check.batch,
-        aborted: result.aborted === true,
-        changedSources: check.changedSources,
-        unconfirmed: check.unconfirmed,
-      })
-      : result.text)
-    : renderSftpFailure(result);
-  const lines = [body];
-  if (persistNote) lines.push(persistNote);
-  // 批量结果的执行结果统计由 renderBatchUploadOutcome 输出，这里只补权限来源。
-  lines.push(result.ok && !check.batch ? `${permissionNote}；执行结果：成功。` : result.ok ? `${permissionNote}。` : `${permissionNote}；执行结果：失败。`);
-  lines.push(audit);
-  return lines.join('\n');
+  return degradeNote + await executeSftpWork(ctx, config, deps, prepared, exec && exec.signal);
 }

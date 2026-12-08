@@ -3,9 +3,8 @@
  */
 
 import Client from 'ssh2-sftp-client';
-import { createWriteStream } from 'node:fs';
-import { mkdir, rename, unlink } from 'node:fs/promises';
-import { randomBytes } from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { mkdir, rename, stat, unlink } from 'node:fs/promises';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { dirname } from 'node:path';
@@ -150,6 +149,53 @@ function formatSize(size) {
   if (size < 1024) return `${size} B`;
   if (size < 1048576) return `${(size / 1024).toFixed(1)}KB`;
   return `${(size / 1048576).toFixed(1)}MB`;
+}
+
+/** 进度行节流发射器：至少 500ms 一次；force 跳过节流；文本先脱敏。 */
+function makeProgressReporter(onProgress, credential) {
+  if (typeof onProgress !== 'function') return null;
+  let lastEmit = 0;
+  const safe = (line) => {
+    try {
+      onProgress(maskSecrets(maskCredentialText(String(line ?? ''), credential)));
+    } catch {
+      // 观察者失败不影响传输本身
+    }
+  };
+  return {
+    line(line, force = false) {
+      const now = Date.now();
+      if (!force && now - lastEmit < 500) return;
+      lastEmit = now;
+      safe(line);
+    },
+  };
+}
+
+/** 上传流逐字节计数器：回调接收累计字节数。 */
+class CountTransform extends Transform {
+  constructor(onTick) {
+    super();
+    this.sent = 0;
+    this.onTick = onTick;
+  }
+
+  _transform(chunk, _encoding, callback) {
+    this.sent += chunk.length;
+    if (typeof this.onTick === 'function') this.onTick(this.sent);
+    callback(null, chunk);
+  }
+}
+
+/** 本地文件大小：优先取传入值，否则 stat；都失败返回 null。 */
+async function resolveLocalSize(sizeBytes, local) {
+  if (Number.isFinite(sizeBytes)) return sizeBytes;
+  try {
+    const info = await stat(local);
+    return Number.isFinite(info && info.size) ? info.size : null;
+  } catch {
+    return null;
+  }
 }
 
 /** 渲染 list 结果（目录加 / 后缀区分、文件带大小；有界）。 */
@@ -383,33 +429,66 @@ async function runClientOperation(client, spec) {
     case 'upload': {
       // 上传前快照权威 start.sh（若上传目标本身就是 start.sh，取到的正是其既有正确 mode）。
       const snapshot = await resolveStartShSnapshot(client);
-      await client.put(local, remote);
+      const progress = makeProgressReporter(spec.onProgress, spec.credential);
+      const localSize = await resolveLocalSize(spec.sizeBytes, local);
+      if (spec.resume === true) {
+        let remoteInfo;
+        try {
+          remoteInfo = await client.stat(remote);
+        } catch {
+          remoteInfo = undefined;
+        }
+        if (remoteInfo && Number.isFinite(remoteInfo.size) && localSize !== null) {
+          if (remoteInfo.size === localSize) {
+            const syncNote = await syncUploadPermissions(client, remote, snapshot);
+            return boundText(`远端 ${remote} 已存在等长文件（${formatSize(localSize)}），按续传语义跳过上传。\n${syncNote}`);
+          }
+          if (remoteInfo.size < localSize) {
+            await client.append(createReadStream(local, { start: remoteInfo.size }), remote);
+            const syncNote = await syncUploadPermissions(client, remote, snapshot);
+            return boundText(`已续传 ${local} → ${remote}（追加 ${formatSize(localSize - remoteInfo.size)}）。\n${syncNote}`);
+          }
+          throw new Error(`远端 ${remote} 大小 ${formatSize(remoteInfo.size)} 大于本地 ${formatSize(localSize)}：resume 续传必然拼接出错误内容，请改为覆盖上传（resume:false）。`);
+        }
+      }
+      if (progress && Number.isFinite(localSize) && localSize > 0) {
+        const counter = new CountTransform((sent) => progress.line(`上传 ${formatSize(sent)}/${formatSize(localSize)}`));
+        createReadStream(local).pipe(counter);
+        await client.put(counter, remote);
+        progress.line(`上传 ${formatSize(localSize)}/${formatSize(localSize)}`, true);
+      } else {
+        await client.put(local, remote);
+      }
       const syncNote = await syncUploadPermissions(client, remote, snapshot);
       return `已上传 ${local} → ${remote}（约 ${Math.round((sizeMB ?? 0) * 10) / 10}MB）。\n${syncNote}`;
     }
     case 'download': {
       const maxBytes = Number.isFinite(spec.maxBytes) && spec.maxBytes > 0 ? spec.maxBytes : undefined;
       if (typeof spec.validateLocalWrite === 'function') await spec.validateLocalWrite();
-      if (maxBytes !== undefined) {
-        // 受限额度预检：远端元数据优先（stat 失败不阻断，随后由流式计数兜底）。
-        let remoteSize;
+      let remoteSize;
+      if (maxBytes !== undefined || spec.resume === true) {
         try {
           const info = await client.stat(remote);
           if (info && Number.isFinite(info.size)) remoteSize = info.size;
         } catch {
           remoteSize = undefined;
         }
-        if (remoteSize !== undefined && remoteSize > maxBytes) {
-          throw new Error(`远程文件 ${remote} 大小 ${formatSize(remoteSize)} 超过受限传输配额（${formatSize(maxBytes)}）：未写入本地文件。`);
-        }
+      }
+      if (maxBytes !== undefined && remoteSize !== undefined && remoteSize > maxBytes) {
+        throw new Error(`远程文件 ${remote} 大小 ${formatSize(remoteSize)} 超过受限传输配额（${formatSize(maxBytes)}）：未写入本地文件。`);
       }
       await mkdir(dirname(local), { recursive: true });
       if (typeof spec.validateLocalWrite === 'function') await spec.validateLocalWrite();
-      if (maxBytes === undefined) {
+      if (maxBytes === undefined && spec.resume !== true) {
         await client.get(remote, local);
         return `已下载 ${remote} → ${local}。`;
       }
-      return downloadWithQuota(client, remote, local, maxBytes, spec.signal);
+      return downloadToLocal(client, remote, local, maxBytes, spec.signal, {
+        resume: spec.resume === true,
+        onProgress: spec.onProgress,
+        remoteSize,
+        credential: spec.credential,
+      });
     }
     default:
       return `不支持的操作 ${String(operation)}`;
@@ -445,48 +524,85 @@ export async function runSftpOperation(spec) {
   }
 }
 
-/** 受限下载的逐字节计数器：超过配额立即中止整个管道（临时文件由调用方清理）。 */
+/** 受限下载的逐字节计数器：从偏移起算，超过配额立即中止整个管道；onTick 收到新增字节数。 */
 class QuotaCountTransform extends Transform {
-  constructor(maxBytes, remote) {
+  constructor(maxBytes, remote, offset = 0) {
     super();
     this.maxBytes = maxBytes;
     this.remote = remote;
-    this.total = 0;
+    this.total = offset;
+    this.delta = 0;
+    this.onTick = null;
   }
 
   _transform(chunk, _encoding, callback) {
     this.total += chunk.length;
+    this.delta += chunk.length;
     if (this.total > this.maxBytes) {
       callback(new Error(`远程文件 ${this.remote} 实际传输 ${formatSize(this.total)} 超过受限传输配额（${formatSize(this.maxBytes)}）：已中止，本地目标未被改动。`));
       return;
     }
+    if (typeof this.onTick === 'function') this.onTick(this.delta);
     callback(null, chunk);
   }
 }
 
-/**
- * 受限流式下载：写入同目录临时文件并逐字节计数；超限/取消即中止并删除临时文件，
- * 成功后原子替换本地目标——覆盖场景下原文件在下载失败或取消时保持不变。
- */
-async function downloadWithQuota(client, remote, local, maxBytes, signal) {
-  const temp = `${local}.simpsftp-${randomBytes(8).toString('hex')}.part`;
-  const counter = new QuotaCountTransform(maxBytes, remote);
+/** 流式下载：写确定性临时文件后原子替换目标；resume 按已有大小续写，失败时 resume:false 删临时文件、resume:true 保留。 */
+async function downloadToLocal(client, remote, local, maxBytes, signal, { resume = false, onProgress, remoteSize, credential } = {}) {
+  const temp = `${local}.simpsftp.part`;
+  const progress = makeProgressReporter(onProgress, credential);
+  let start = 0;
+  let staleNote = '';
+  if (resume) {
+    let existing = 0;
+    try {
+      const info = await stat(temp);
+      if (info.isFile()) existing = info.size;
+    } catch {
+      existing = 0;
+    }
+    if (remoteSize !== undefined && existing === remoteSize) {
+      await rename(temp, local);
+      return `已下载 ${remote} → ${local}（${formatSize(existing)} 字节，由已有临时文件收尾）。`;
+    }
+    if (remoteSize !== undefined && existing > remoteSize) {
+      staleNote = '（已有临时文件大于远端大小，已重新下载）';
+    } else if (existing > 0) {
+      start = existing;
+    }
+  }
+  const counter = maxBytes !== undefined ? new QuotaCountTransform(maxBytes, remote, start) : null;
+  if (counter && progress) {
+    counter.onTick = (delta) => progress.line(`下载 ${formatSize(start + delta)}/${remoteSize !== undefined ? formatSize(remoteSize) : '…'}`);
+  }
   let readStream;
   const destroyRead = () => {
     if (readStream && typeof readStream.destroy === 'function') {
       try { readStream.destroy(); } catch { /* 已销毁 */ }
     }
   };
+  const readOptions = start > 0 ? { start } : undefined;
   try {
     await raceAbort((async () => {
-      readStream = await client.get(remote);
-      await pipeline(readStream, counter, createWriteStream(temp, { flags: 'w' }));
+      if (counter) {
+        readStream = await client.get(remote, undefined, readOptions ? { readStreamOptions: readOptions } : undefined);
+        await pipeline(readStream, counter, createWriteStream(temp, { flags: start > 0 ? 'a' : 'w' }));
+      } else {
+        await client.get(remote, temp, {
+          ...(readOptions ? { readStreamOptions: readOptions } : {}),
+          writeStreamOptions: { flags: start > 0 ? 'a' : 'w' },
+        });
+      }
     })(), signal, () => { void closeClient(client); void destroyRead(); });
     await rename(temp, local);
-    return `已下载 ${remote} → ${local}（${counter.total} 字节）。`;
+    const resumedNote = start > 0 ? `（续传自 ${formatSize(start)}）` : '';
+    const byteNote = counter ? `${counter.delta} 字节` : remoteSize !== undefined ? formatSize(remoteSize) : '已完成';
+    return `已下载 ${remote} → ${local}（${byteNote}${resumedNote}${staleNote}）。`;
   } catch (err) {
     destroyRead();
-    try { await unlink(temp); } catch { /* 临时文件不存在或已被替换 */ }
+    if (!resume) {
+      try { await unlink(temp); } catch { /* 临时文件不存在或已被替换 */ }
+    }
     throw err;
   }
 }
@@ -500,7 +616,14 @@ export async function runSftpBatchUpload(spec) {
   const files = Array.isArray(spec.files) ? spec.files : [];
   const { remoteRoot, credential, signal } = spec;
   const factory = spec.clientFactory ?? defaultClientFactory;
+  const resume = spec.resume === true;
+  const progress = makeProgressReporter(spec.onProgress, credential);
+  const emitItem = typeof spec.onItem === 'function' ? spec.onItem : null;
   const items = files.map((file) => ({ rel: file.rel, remote: file.remote, bytes: file.bytes, status: 'pending', note: '' }));
+  let totalBytes = 0;
+  for (const file of files) totalBytes += Number.isFinite(file.bytes) ? file.bytes : 0;
+  let cumulativeBytes = 0;
+  let doneCount = 0;
   let client;
   let aborted = false;
   try {
@@ -540,9 +663,27 @@ export async function runSftpBatchUpload(spec) {
         continue;
       }
       try {
-        await raceAbort(putBatchFile(client, files[i], remoteRoot, createdDirs), signal, () => { void closeClient(client); });
+        const putResult = await raceAbort(
+          putBatchFile(client, files[i], remoteRoot, createdDirs, { resume }),
+          signal,
+          () => { void closeClient(client); },
+        );
         item.status = 'done';
-        item.note = await syncUploadPermissions(client, files[i].remote, snapshot);
+        const syncNote = await syncUploadPermissions(client, files[i].remote, snapshot);
+        if (putResult && putResult.kind === 'skipped') {
+          item.note = `远端已存在等长文件，按续传语义跳过（${formatSize(files[i].bytes)}）；${syncNote}`;
+        } else if (putResult && putResult.kind === 'appended') {
+          item.note = `续传尾部 ${formatSize(putResult.bytes)}；${syncNote}`;
+        } else {
+          item.note = syncNote;
+        }
+        cumulativeBytes += Number.isFinite(files[i].bytes) ? files[i].bytes : 0;
+        doneCount += 1;
+        if (progress) progress.line(`${doneCount}/${files.length} · ${formatSize(cumulativeBytes)}/${formatSize(totalBytes)}`, true);
+        const statusText = putResult && putResult.kind === 'skipped'
+          ? '跳过（远端等长）'
+          : putResult && putResult.kind === 'appended' ? '续传完成' : '完成';
+        if (emitItem) emitItem(`${item.rel} → ${item.remote}：${statusText}`);
       } catch (err) {
         if ((signal && signal.aborted) || (err && err.aborted)) {
           aborted = true;
@@ -570,13 +711,32 @@ export async function runSftpBatchUpload(spec) {
   }
 }
 
-/** 批量单文件写入：先确保父目录存在（递归创建，逐目录去重），再按批准映射 put。 */
-async function putBatchFile(client, file, remoteRoot, createdDirs) {
+/** 批量单文件写入：先确保父目录存在，再按 resume 语义（等长跳过/远端小续 append/远端大拒绝）或覆盖 put。 */
+async function putBatchFile(client, file, remoteRoot, createdDirs, options = {}) {
   const rel = String(file.rel ?? '');
   const parentRel = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
   if (parentRel !== '' && !createdDirs.has(parentRel)) {
     await client.mkdir(joinRemotePath(remoteRoot, parentRel), true);
     createdDirs.add(parentRel);
   }
+  if (options.resume === true) {
+    let remoteInfo;
+    try {
+      remoteInfo = await client.stat(file.remote);
+    } catch {
+      remoteInfo = undefined;
+    }
+    if (remoteInfo && Number.isFinite(remoteInfo.size)) {
+      if (remoteInfo.size === file.bytes) {
+        return { kind: 'skipped' };
+      }
+      if (remoteInfo.size < file.bytes) {
+        await client.append(createReadStream(file.abs, { start: remoteInfo.size }), file.remote);
+        return { kind: 'appended', bytes: file.bytes - remoteInfo.size };
+      }
+      throw new Error(`远端 ${file.remote} 大小大于本地清单（${formatSize(remoteInfo.size)} > ${formatSize(file.bytes)}）：拒绝续传。`);
+    }
+  }
   await client.put(file.abs, file.remote);
+  return { kind: 'put' };
 }
