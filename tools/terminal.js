@@ -14,6 +14,7 @@ import { assertInstanceId, sanitizeApprovalText } from '../src/validate.js';
 import { resolveSimpfunPermissions, permissionSourceText } from '../src/permissions.js';
 import { readVolatile } from '../src/config.js';
 import { persistOperationGrant } from '../src/permission-preferences.js';
+import { probeJobs, startTerminalBackgroundJob } from '../src/sftp-jobs.js';
 
 /** 审批问题稳定 id。 */
 const TERMINAL_APPROVAL_ID = 'simpfun-terminal-approval';
@@ -86,7 +87,28 @@ function validateExec(args) {
   return null;
 }
 
-/** 执行一次 simpfun_terminal 调用：校验 → 登录态预检 → 按当前会话策略分支 → 会话/渲染。 */
+/** 后台任务 label：单行描述操作（命令脱敏截断，不含 token）。 */
+function buildTerminalLabel(callArgs, mode) {
+  if (mode === 'exec') return `exec ${sanitizeApprovalText(String(callArgs.command ?? ''), 60)}（实例 ${callArgs.instanceId}）`;
+  if (mode === 'logs') return `logs（实例 ${callArgs.instanceId}）`;
+  return `info（实例 ${callArgs.instanceId}）`;
+}
+
+/** 终端执行段（同步与后台共用）：连接并收集输出；__failure 经 renderApiFailure 渲染。 */
+async function executeTerminalWork(deps, callArgs, mode, state, { signal, persistNote, permissionNote }) {
+  let outcome;
+  try {
+    outcome = await runTerminal(deps, callArgs, mode, { signal });
+  } catch {
+    return ['终端操作异常：调用未完成，敏感错误详情已隐藏。', persistNote, permissionNote].filter(Boolean).join('\n');
+  }
+  const text = outcome && typeof outcome === 'object' && outcome.__failure
+    ? renderApiFailure(normalizeResult(outcome.__failure), state)
+    : outcome;
+  return [text, persistNote, permissionNote].filter(Boolean).join('\n');
+}
+
+/** 执行一次 simpfun_terminal 调用：校验 → 登录态预检 → 按当前会话策略分支（审批先行）→ 后台或同步执行。 */
 export async function runSimpfunTerminal(ctx, deps, args, exec = {}, config = {}) {
   const mode = args && args.operation;
   if (mode !== 'info' && mode !== 'logs' && mode !== 'exec') {
@@ -157,16 +179,31 @@ export async function runSimpfunTerminal(ctx, deps, args, exec = {}, config = {}
     }
   }
 
-  let outcome;
-  try {
-    outcome = await runTerminal(deps, callArgs, mode, { signal: exec && exec.signal });
-  } catch {
-    return ['终端操作异常：调用未完成，敏感错误详情已隐藏。', persistNote, permissionNote].filter(Boolean).join('\n');
+  const work = (signal) => executeTerminalWork(deps, callArgs, mode, state, { signal, persistNote, permissionNote });
+
+  const wantBackground = !args || args.background !== false;
+  let degradeNote = '';
+  if (wantBackground) {
+    const jobs = probeJobs(ctx);
+    if (!jobs) {
+      degradeNote = '后台任务服务不可用，已同步执行。\n';
+    } else if (!(exec && exec.agent)) {
+      degradeNote = '后台任务不可用：当前调用没有归属会话，已同步执行。\n';
+    } else {
+      const started = startTerminalBackgroundJob(jobs, {
+        label: buildTerminalLabel(callArgs, mode),
+        execute: async ({ signal }) => {
+          const text = await work(signal);
+          return { ok: true, text };
+        },
+      }, exec);
+      if (started.ok) {
+        return `终端操作已转入后台：任务 ${started.jobId}（可用 job_output 读取、job_list 查看、job_kill 取消；完成时自动通知）。`;
+      }
+      degradeNote = '后台任务服务不可用，已同步执行。\n';
+    }
   }
-  const text = outcome && typeof outcome === 'object' && outcome.__failure
-    ? renderApiFailure(normalizeResult(outcome.__failure), state)
-    : outcome;
-  return [text, persistNote, permissionNote].filter(Boolean).join('\n');
+  return degradeNote + await work(exec && exec.signal);
 }
 
 /** 注册 simpfun_terminal 工具。 */
@@ -179,7 +216,9 @@ export async function registerTerminalTools(ctx, config, deps) {
       + 'operation=logs 拉取终端历史输出；operation=exec 向实例正在运行的服务器程序控制台发送一条命令'
       + '（该控制台不是 shell：游戏内动作用游戏命令，如 Minecraft 广播用 say；shell 命令如 echo 对游戏无效）。'
       + '发命令前宜先经 simpfun_instance 确认实例运行的游戏（game_info），并用 simpfun_onecmd_menu 查看该实例可用的一键命令。'
+      + '所有操作默认转入 DSH 后台任务执行：工具调用立即返回任务 id，完成时自动通知；可用 job_output 读取、job_list 查看、job_kill 取消。传 background:false 改为同步执行并直接返回结果文本。'
       + 'exec 属任意命令执行：普通 Full access 会话直接执行；其他模式按 DSH 当前审批策略处理，never 不会弹出确认框。受限 ask 提供拒绝/允许/总是允许，其中总是允许只对当前实例的全部终端命令生效，授权键为 terminal:exec:<instanceId>，共享配置的会话均可见，可在设置页删除撤销；命令文本不写入名单。用户拒绝或确认通道不可用时不建立连接。'
+      + '受限会话的审批卡仍在工具调用内先行完成，确认后才创建后台任务。'
       + 'waitMs（exec/logs 可选，800–8000）为收输出的静默窗口毫秒数。instanceId 为 1–16 位数字形式的实例 ID（serverid）。',
     parameters: {
       operation: {
@@ -191,6 +230,7 @@ export async function registerTerminalTools(ctx, config, deps) {
       instanceId: { type: 'string', required: true, description: '目标实例 ID（serverid，1–16 位数字字符串）' },
       command: { type: 'string', description: 'exec 必填：要在终端执行的一条命令（≤200 字符）' },
       waitMs: { type: 'number', description: 'exec/logs 可选：收集输出的静默窗口毫秒数（默认 2500，上限 8000）' },
+      background: { type: 'boolean', description: '默认 true：转入 DSH 后台任务执行（立即返回任务 id，完成自动通知）；false：同步执行并直接返回结果文本' },
     },
     output: {
       schema: { type: 'string' },

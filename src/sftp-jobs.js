@@ -113,8 +113,16 @@ function startBackgroundJob(jobs, prepared, exec, kind, onProgress, pool) {
     const done = (async () => {
       try {
         if (pool) {
-          routeProgress(waitingLine(pool));
-          await pool.acquire(controller.signal);
+          // 只有真正排队等待时才写进度行：槽位立即可得时避免无意义的「等待并发槽位」噪音。
+          const acquirePromise = pool.acquire(controller.signal);
+          let acquiredImmediately = false;
+          acquirePromise.then(
+            () => { acquiredImmediately = true; },
+            () => { acquiredImmediately = true; },
+          );
+          await Promise.resolve();
+          if (!acquiredImmediately) routeProgress(waitingLine(pool));
+          await acquirePromise;
           slotHeld = true;
         }
         const result = await execute({

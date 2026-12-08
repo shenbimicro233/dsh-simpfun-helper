@@ -29,6 +29,7 @@ export const Config = Schema.object({
   autoApprovedOperations: Schema.array(Schema.string()).default([]).volatile().description('受限模式下持久授权的变更/SFTP/终端操作 id（跨会话共享、可撤销；如 power、sftp:write、terminal:exec:12345；路径、命令和单次选择不入名单；DSH 会话审批策略决定能否询问，Full access 由 DSH 权限直通）'),
   sftpBatchMaxFiles: Schema.number().default(50).volatile().description('受限模式下 SFTP 单批文件数上限；Full access 不受插件额度限制'),
   sftpBatchMaxMB: Schema.number().default(256).volatile().description('受限模式下 SFTP 单批总大小上限（MB）；Full access 不受插件额度限制'),
+  sftpMaxConcurrentTransfers: Schema.number().default(2).volatile().description('SFTP 并发上传/下载数上限（≥1；超限传输在后台任务中排队等待）'),
   localFileRoots: Schema.array(Schema.string()).default([]).volatile().description('受限模式下 SFTP 上传/下载允许的本地根目录（空=内置工作区/桌面/下载；Full access 不受插件目录限制；路径经 realpath 解析）'),
   docsOnlineBase: Schema.string().default(DEFAULT_DOCS_ONLINE_INDEX_URL).volatile().description('在线维基索引文档的完整 HTTPS URL（配置是什么就取什么，不自动改写；单页取其所在目录 llms.mdx；须 HTTPS、不含凭据）'),
   docsOnlineTtlMs: Schema.number().default(DEFAULT_DOCS_ONLINE_TTL_MS).volatile().description('在线索引/页面缓存有效期（毫秒）'),

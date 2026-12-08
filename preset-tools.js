@@ -6,6 +6,7 @@
  * 共享依赖经内核发布的 simpfunCore 服务桥读取；本入口不发布任何服务。
  */
 import { readVolatile } from './src/config.js';
+import { createTransferPool } from './src/transfer-pool.js';
 import { registerLoginTools } from './tools/login.js';
 import { registerLogoutTools } from './tools/logout.js';
 import { registerStatusTools } from './tools/status.js';
@@ -81,7 +82,10 @@ export async function apply(ctx) {
   }));
 
   // SFTP 网关（simpfun_sftp 三层门禁；in-process ssh2-sftp-client，无子进程）。
-  await registerSftpTools(ctx, config, deps);
+  // 传输并发池在预设作用域创建一次（默认上限 2），每次后台任务启动时由网关按
+  // sftpMaxConcurrentTransfers volatile 快照调整上限；池不作为服务发布。
+  const sftpTransferPool = createTransferPool(2);
+  await registerSftpTools(ctx, config, { ...deps, sftpTransferPool });
 
   // 终端/任务队列/计划任务（simpfun_terminal exec 按 DSH 权限与实例授权处理；simpfun_tasks/simpfun_schedule 只读；
   // 变更走 simpfun_action 的 schedule_create/schedule_delete/cancel_task/reset_sftp_password）。

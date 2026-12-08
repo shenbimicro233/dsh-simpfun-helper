@@ -98,6 +98,7 @@ window.__ModuleLoader__.load({
       saveRefused: '保存被拒绝：配置可能已被并发修改，草稿已保留，请刷新后重试。',
       noChanges: '没有需要保存的修改。',
       badNumber: '数值字段格式不正确：',
+      badNumberRange: '数值超出允许范围：',
       fDocsOnlineBase: '在线维基地址',
       fDocsOnlineTtlMs: '在线缓存有效期',
       fRequestTimeoutMs: 'API 超时',
@@ -105,6 +106,7 @@ window.__ModuleLoader__.load({
       fAutoApprovedOperations: '免审批操作项',
       fSftpBatchMaxFiles: '单批文件数上限',
       fSftpBatchMaxMB: '单批大小上限（MB）',
+      fSftpMaxConcurrentTransfers: '并发传输上限',
       fLocalFileRoots: '本地文件根目录（逗号分隔）',
       gActionOps: '实例操作（simpfun_action）',
       gSftpOps: 'SFTP 文件操作（变更类）',
@@ -128,6 +130,7 @@ window.__ModuleLoader__.load({
       hAutoApprovedOperations: '选择对应操作项。',
       hSftpBatchMaxFiles: '受限模式下单次批量传输允许处理的文件数量上限（单文件计为一项，超出在预检阶段拒绝且远程零写入）；Full access 不受此插件门槛限制。',
       hSftpBatchMaxMB: '受限模式下单次批量传输允许处理的总大小上限，单位为 MB（单文件同样受限，超出在预检阶段拒绝；下载按远端大小预检并逐字节计数）；Full access 不受此插件门槛限制。',
+      hSftpMaxConcurrentTransfers: 'SFTP 上传/下载允许同时进行的传输数上限，下限 1（默认 2）；超限任务在后台队列中排队等待。',
       hLocalFileRoots: '受限模式下上传/下载允许访问的本地目录，逗号分隔；留空使用内置工作区、桌面和下载目录。目录外的文件/目录仍可经一次性授权卡上传（仅授权本次，不写入名单）。Full access 不受这些插件目录限制。',
     };
 
@@ -581,6 +584,7 @@ window.__ModuleLoader__.load({
       { key: 'autoApprovedOperations', label: 'fAutoApprovedOperations', help: 'hAutoApprovedOperations', kind: 'multi' },
       { key: 'sftpBatchMaxFiles', label: 'fSftpBatchMaxFiles', help: 'hSftpBatchMaxFiles', kind: 'number' },
       { key: 'sftpBatchMaxMB', label: 'fSftpBatchMaxMB', help: 'hSftpBatchMaxMB', kind: 'number' },
+      { key: 'sftpMaxConcurrentTransfers', label: 'fSftpMaxConcurrentTransfers', help: 'hSftpMaxConcurrentTransfers', kind: 'number', min: 1 },
       { key: 'localFileRoots', label: 'fLocalFileRoots', help: 'hLocalFileRoots', kind: 'list' },
     ];
 
@@ -610,6 +614,9 @@ window.__ModuleLoader__.load({
           if (raw === '') continue;
           const num = Number(raw);
           if (!Number.isFinite(num)) return { ops: [], error: t('badNumber') + t(def.label) };
+          if (def.min !== undefined && num < def.min) {
+            return { ops: [], error: t('badNumberRange') + t(def.label) + `（≥ ${def.min}）` };
+          }
           if (num !== old) ops.push({ op: 'set', path: [def.key], value: num });
         } else if (def.kind === 'list') {
           const list = String(draft[def.key] || '').split(',').map((s) => s.trim()).filter(Boolean);
