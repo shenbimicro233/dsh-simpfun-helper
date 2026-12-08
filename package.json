@@ -11,7 +11,7 @@
   "scripts": {
     "lint": "node scripts/check.js syntax",
     "typecheck": "node scripts/check.js contracts",
-    "test": "node --test test/actions.test.js test/api-client.test.js test/client.test.js test/credentials.test.js test/docs-online.test.js test/docs-tools.test.js test/login-flow.test.js test/login-web.test.js test/preset-tools.test.js test/permissions.test.js test/read-format.test.js test/sftp-client.test.js test/sftp-gateway.test.js test/sftp-transfer.test.js test/tasks.test.js test/terminal.test.js test/ui-routes.test.js test/validate.test.js test/validator.test.js test/volatile.test.js test/system-prompt.test.js test/prompt-section.test.js"
+    "test": "node --test test/actions.test.js test/api-client.test.js test/client.test.js test/credentials.test.js test/docs-online.test.js test/docs-tools.test.js test/login-flow.test.js test/login-web.test.js test/preset-tools.test.js test/permissions.test.js test/read-format.test.js test/sftp-client.test.js test/sftp-gateway.test.js test/sftp-jobs.test.js test/sftp-transfer.test.js test/transfer-pool.test.js test/tasks.test.js test/terminal.test.js test/ui-routes.test.js test/validate.test.js test/validator.test.js test/volatile.test.js test/system-prompt.test.js test/prompt-section.test.js"
   },
   "dependencies": {
     "ssh2-sftp-client": "13.0.1"
