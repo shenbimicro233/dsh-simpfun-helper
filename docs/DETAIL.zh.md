@@ -23,6 +23,7 @@
 - 无后台任务服务时自动降级为同步执行并在结果中注明，插件功能不受影响。
 - `simpfun_sftp` 的 `upload`/`download` 支持 `resume: true` 断点续传：下载续写同目录 `.simpsftp.part` 临时文件；上传对远端较小文件续写尾部、等长跳过、远端更大拒绝。续传只按字节偏移进行，不校验远端半截内容与本地前缀一致。
 - `upload`/`download` 可并行发起，同时进行的传输数受配置 `sftpMaxConcurrentTransfers` 限制（默认 2，下限 1），超限任务在后台排队等待；同一目标路径的并发传输冲突不保证。
+- 单个上传文件内部使用并行 SFTP WRITE 提升高延迟网络吞吐：`sftpUploadWriteConcurrency` 控制在途请求数（默认 64，范围 1–256），`sftpUploadChunkSizeBytes` 控制块大小（默认 32768，范围 1024–1048576）。覆盖上传优先走 `fastPut`，失败自动回退串行兼容模式；续传按远端 offset 并行写入，失败或取消时先在原远端句柄上恢复并校验原长度，恢复成功才回退，失败则拒绝继续拼接。
 
 ## 注意
 

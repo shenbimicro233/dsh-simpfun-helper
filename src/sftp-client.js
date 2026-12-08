@@ -4,7 +4,7 @@
 
 import Client from 'ssh2-sftp-client';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, rename, stat, unlink } from 'node:fs/promises';
+import { mkdir, open, rename, stat, unlink } from 'node:fs/promises';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { dirname } from 'node:path';
@@ -20,6 +20,24 @@ export const DEFAULT_READ_MAX_LINES = 200;
 
 /** list 单次展示条目上限。 */
 export const DEFAULT_LIST_LIMIT = 200;
+
+/** 单文件上传并行 WRITE 请求数默认值（与 ssh2 fastPut 默认一致）。 */
+export const DEFAULT_UPLOAD_WRITE_CONCURRENCY = 64;
+
+/** 单文件上传 WRITE 块大小默认值（与 ssh2 fastPut 默认一致）。 */
+export const DEFAULT_UPLOAD_CHUNK_SIZE_BYTES = 32768;
+
+/** WRITE 块大小下限：过小的块只会放大协议往返开销。 */
+export const MIN_UPLOAD_CHUNK_SIZE_BYTES = 1024;
+
+/** 单文件并行 WRITE 请求数上限：限制最坏内存占用并降低远端限流风险。 */
+export const MAX_UPLOAD_WRITE_CONCURRENCY = 256;
+
+/** WRITE 块大小上限：限制最坏内存占用并降低远端兼容性风险。 */
+export const MAX_UPLOAD_CHUNK_SIZE_BYTES = 1024 * 1024;
+
+/** 并行写入缓冲上限：即使用户同时调高并发与块大小，也避免内存失控。 */
+export const MAX_UPLOAD_BUFFER_BYTES = 64 * 1024 * 1024;
 
 /** 连接被拒/认证失败特征（命中后强制刷新凭据重试一次）。 */
 const REFUSED_RE = /connection refused|econnrefused|authentication|auth fail|permission denied/i;
@@ -198,6 +216,64 @@ async function resolveLocalSize(sizeBytes, local) {
   }
 }
 
+/** 归一化正整数值：非法/低于下限回默认，超过上限按上限夹取。 */
+function normalizePositiveInteger(value, fallback, min, max = Number.POSITIVE_INFINITY) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < min) return fallback;
+  return Math.min(Math.floor(num), max);
+}
+
+/** 底层 SFTP open → Promise（保持方法调用形式，避免 this 丢失）。 */
+function sftpOpen(sftp, path, flags) {
+  return new Promise((resolve, reject) => {
+    sftp.open(path, flags, (err, handle) => (err ? reject(err) : resolve(handle)));
+  });
+}
+
+/** 底层 SFTP write → Promise。 */
+function sftpWrite(sftp, handle, buffer, offset, length, position) {
+  return new Promise((resolve, reject) => {
+    sftp.write(handle, buffer, offset, length, position, (err, bytes) => {
+      if (err) reject(err);
+      else resolve(bytes);
+    });
+  });
+}
+
+/** 底层 SFTP close → Promise；清理失败不掩盖主错误。 */
+function sftpClose(sftp, handle) {
+  return new Promise((resolve, reject) => {
+    sftp.close(handle, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
+/** 底层 SFTP fstat → Promise；用于校验恢复/最终写入结果。 */
+function sftpFstat(sftp, handle) {
+  return new Promise((resolve, reject) => {
+    sftp.fstat(handle, (err, stats) => (err ? reject(err) : resolve(stats)));
+  });
+}
+
+/** 底层 SFTP fsetstat → Promise；用于关闭句柄前恢复远端文件长度。 */
+function sftpFsetstat(sftp, handle, attrs) {
+  return new Promise((resolve, reject) => {
+    sftp.fsetstat(handle, attrs, (err) => (err ? reject(err) : resolve()));
+  });
+}
+
+/** 判断底层客户端是否具备安全并行续传所需的全部 API。 */
+function supportsParallelResume(client) {
+  const sftp = client && client.sftp;
+  return Boolean(
+    sftp
+    && typeof sftp.open === 'function'
+    && typeof sftp.write === 'function'
+    && typeof sftp.close === 'function'
+    && typeof sftp.fstat === 'function'
+    && typeof sftp.fsetstat === 'function',
+  );
+}
+
 /** 渲染 list 结果（目录加 / 后缀区分、文件带大小；有界）。 */
 function formatListing(remote, entries, limit) {
   const head = `远程目录 ${remote} 列表：`;
@@ -366,6 +442,168 @@ async function syncUploadPermissions(client, remote, snapshot) {
   return `权限已按 start.sh 同步（${applied.join('，')}）。`;
 }
 
+/** 并行写入本地尾部；失败/取消时先在原句柄恢复远端长度，再交给调用方串行回退。 */
+async function parallelUploadRange(client, spec, start) {
+  const sftp = client && client.sftp;
+  if (!supportsParallelResume(client)) {
+    throw new Error('当前 SFTP 客户端不支持安全并行续传。');
+  }
+  if (spec.signal && spec.signal.aborted) {
+    const err = new Error('SFTP 操作已取消（收到中止信号）');
+    err.aborted = true;
+    throw err;
+  }
+
+  const { local, remote, signal, credential } = spec;
+  const localSize = await resolveLocalSize(spec.sizeBytes, local);
+  if (!Number.isFinite(localSize) || start < 0 || start > localSize) {
+    throw new Error(`无法安全续传：本地大小或远端偏移非法（远端 ${formatSize(start)} / 本地 ${formatSize(localSize)}）。`);
+  }
+  const totalBytes = localSize - start;
+  const concurrency = normalizePositiveInteger(
+    spec.uploadWriteConcurrency,
+    DEFAULT_UPLOAD_WRITE_CONCURRENCY,
+    1,
+    MAX_UPLOAD_WRITE_CONCURRENCY,
+  );
+  const chunkSize = normalizePositiveInteger(
+    spec.uploadChunkSizeBytes,
+    DEFAULT_UPLOAD_CHUNK_SIZE_BYTES,
+    MIN_UPLOAD_CHUNK_SIZE_BYTES,
+    MAX_UPLOAD_CHUNK_SIZE_BYTES,
+  );
+  const bufferedChunkLimit = Math.max(1, Math.floor(MAX_UPLOAD_BUFFER_BYTES / chunkSize));
+  const activeCount = totalBytes === 0
+    ? 0
+    : Math.max(1, Math.min(concurrency, Math.ceil(totalBytes / chunkSize), bufferedChunkLimit));
+  if (activeCount === 0) return;
+
+  const progress = makeProgressReporter(spec.onProgress, credential);
+  const resumeNote = `（续传自 ${formatSize(start)}）`;
+  if (progress) progress.line(`上传 ${formatSize(start)}/${formatSize(localSize)}${resumeNote}`, true);
+
+  const buffer = Buffer.allocUnsafe(activeCount * chunkSize);
+  const localFile = await open(local, 'r');
+  let remoteHandle;
+  let remoteTouched = false;
+  let restoreAttempted = false;
+  let failed = false;
+  let firstError;
+  let settled = false;
+  let active = 0;
+  let nextOffset = 0;
+  let completedBytes = 0;
+  let settle;
+  const done = new Promise((resolve, reject) => { settle = { resolve, reject }; });
+  const settleDone = (error) => {
+    if (settled) return;
+    settled = true;
+    if (error) settle.reject(error);
+    else settle.resolve();
+  };
+
+  const checkAborted = () => {
+    if (!signal || !signal.aborted) return;
+    const err = new Error('SFTP 操作已取消（收到中止信号）');
+    err.aborted = true;
+    throw err;
+  };
+
+  const restoreRemoteRange = async (error) => {
+    if (restoreAttempted || remoteHandle === undefined || !remoteTouched) return error;
+    restoreAttempted = true;
+    let restoreError;
+    try {
+      await sftpFsetstat(sftp, remoteHandle, { size: start });
+      const restored = await sftpFstat(sftp, remoteHandle);
+      if (!restored || !Number.isFinite(restored.size) || restored.size !== start) {
+        throw new Error(`恢复后远端大小校验失败（期望 ${formatSize(start)}，实际 ${formatSize(restored && restored.size)}）`);
+      }
+      return error;
+    } catch (err) {
+      restoreError = err;
+      const cancelled = Boolean(error?.aborted || signal?.aborted);
+      const failure = new Error(
+        `并行续传${cancelled ? '已取消' : '失败'}，且无法把远端恢复到 ${formatSize(start)}；远端文件可能已有空洞，请改用覆盖上传（resume:false）。（原因：${shortErr(error)}；恢复失败：${shortErr(restoreError)}）`,
+      );
+      failure.restoreFailure = true;
+      failure.aborted = cancelled;
+      return failure;
+    }
+  };
+
+  const finishTask = (slot, error) => {
+    active -= 1;
+    if (error && !firstError) firstError = error;
+    if (firstError) {
+      failed = true;
+      if (active === 0) settleDone(firstError);
+      return;
+    }
+    if (nextOffset < totalBytes) dispatch(slot);
+    else if (active === 0) settleDone();
+  };
+
+  const dispatch = (slot) => {
+    if (failed || signal?.aborted || nextOffset >= totalBytes) return;
+    const offset = nextOffset;
+    const length = Math.min(chunkSize, totalBytes - offset);
+    nextOffset += length;
+    active += 1;
+    void (async () => {
+      try {
+        checkAborted();
+        const read = await localFile.read(buffer, slot * chunkSize, length, start + offset);
+        if (read.bytesRead !== length) {
+          throw new Error(`本地源读取不完整（期望 ${length} 字节，实际 ${read.bytesRead} 字节）。`);
+        }
+        checkAborted();
+        remoteTouched = true;
+        const written = await sftpWrite(sftp, remoteHandle, buffer, slot * chunkSize, length, start + offset);
+        if (written !== length) {
+          throw new Error(`远端写入不完整（期望 ${length} 字节，实际 ${written} 字节）。`);
+        }
+        completedBytes += length;
+        if (progress) progress.line(`上传 ${formatSize(start + completedBytes)}/${formatSize(localSize)}${resumeNote}`);
+        finishTask(slot);
+      } catch (err) {
+        finishTask(slot, err);
+      }
+    })();
+  };
+
+  try {
+    remoteHandle = await sftpOpen(sftp, remote, 'r+');
+    for (let slot = 0; slot < activeCount; slot += 1) dispatch(slot);
+    if (active === 0) settleDone();
+    await done;
+    const finalInfo = await sftpFstat(sftp, remoteHandle);
+    if (!finalInfo || !Number.isFinite(finalInfo.size) || finalInfo.size !== localSize) {
+      throw new Error(`远端并行续传结果大小校验失败（期望 ${formatSize(localSize)}，实际 ${formatSize(finalInfo && finalInfo.size)}）`);
+    }
+    if (signal?.aborted) {
+      const error = new Error('SFTP 操作已取消（收到中止信号）');
+      error.aborted = true;
+      throw await restoreRemoteRange(error);
+    }
+  } catch (error) {
+    throw await restoreRemoteRange(error);
+  } finally {
+    if (remoteHandle !== undefined) {
+      try { await sftpClose(sftp, remoteHandle); } catch { /* 主错误优先 */ }
+    }
+    try { await localFile.close(); } catch { /* 本地句柄尽力关闭 */ }
+  }
+}
+
+/** 校验覆盖上传后的远端大小；大小不一致按失败处理，不能把坏文件报告为成功。 */
+async function verifyRemoteUploadSize(client, remote, expected) {
+  const info = await client.stat(remote);
+  if (!info || !Number.isFinite(info.size) || info.size !== expected) {
+    throw new Error(`远端上传结果大小校验失败（期望 ${formatSize(expected)}，实际 ${formatSize(info && info.size)}）`);
+  }
+}
+
 /** 在已连接客户端上执行单个操作（网关已完成路径校验与审批）；返回脱敏有界的中文文案。 */
 async function runClientOperation(client, spec) {
   const { operation, remote, toRemote, local, content, sizeMB, mode, oldString, newString, replaceAll } = spec;
@@ -431,6 +669,18 @@ async function runClientOperation(client, spec) {
       const snapshot = await resolveStartShSnapshot(client);
       const progress = makeProgressReporter(spec.onProgress, spec.credential);
       const localSize = await resolveLocalSize(spec.sizeBytes, local);
+      const writeConcurrency = normalizePositiveInteger(
+        spec.uploadWriteConcurrency,
+        DEFAULT_UPLOAD_WRITE_CONCURRENCY,
+        1,
+        MAX_UPLOAD_WRITE_CONCURRENCY,
+      );
+      const chunkSize = normalizePositiveInteger(
+        spec.uploadChunkSizeBytes,
+        DEFAULT_UPLOAD_CHUNK_SIZE_BYTES,
+        MIN_UPLOAD_CHUNK_SIZE_BYTES,
+        MAX_UPLOAD_CHUNK_SIZE_BYTES,
+      );
       if (spec.resume === true) {
         let remoteInfo;
         try {
@@ -444,30 +694,83 @@ async function runClientOperation(client, spec) {
             return boundText(`远端 ${remote} 已存在等长文件（${formatSize(localSize)}），按续传语义跳过上传。\n${syncNote}`);
           }
           if (remoteInfo.size < localSize) {
-            const resumeNote = `（续传自 ${formatSize(remoteInfo.size)}）`;
-            if (progress) progress.line(`上传 ${formatSize(remoteInfo.size)}/${formatSize(localSize)}${resumeNote}`, true);
-            const source = createReadStream(local, { start: remoteInfo.size });
-            const counted = progress
-              ? source.pipe(new CountTransform((sent) => progress.line(`上传 ${formatSize(remoteInfo.size + sent)}/${formatSize(localSize)}${resumeNote}`)))
-              : source;
-            await client.append(counted, remote);
+            const start = remoteInfo.size;
+            const resumeNote = `（续传自 ${formatSize(start)}）`;
+            let compatibilityNote = '';
+            let usedParallel = false;
+            if (supportsParallelResume(client)) {
+              usedParallel = true;
+              try {
+                await parallelUploadRange(client, spec, start);
+              } catch (parallelError) {
+                if (parallelError?.restoreFailure) throw parallelError;
+                if (parallelError?.aborted || spec.signal?.aborted) throw parallelError;
+                compatibilityNote = '\n并行续传失败，已恢复远端长度并回退串行兼容模式。';
+              }
+            }
+            if (!usedParallel || compatibilityNote) {
+              const source = createReadStream(local, { start });
+              const counted = progress
+                ? source.pipe(new CountTransform((sent) => progress.line(`上传 ${formatSize(start + sent)}/${formatSize(localSize)}${resumeNote}`)))
+                : source;
+              await raceAbort(client.append(counted, remote), spec.signal, () => {
+                source.destroy();
+              });
+              await raceAbort(verifyRemoteUploadSize(client, remote, localSize), spec.signal, () => {
+                void closeClient(client);
+              });
+            }
             if (progress) progress.line(`上传 ${formatSize(localSize)}/${formatSize(localSize)}${resumeNote}`, true);
+            ensureNotAborted(spec.signal);
             const syncNote = await syncUploadPermissions(client, remote, snapshot);
-            return boundText(`已续传 ${local} → ${remote}（追加 ${formatSize(localSize - remoteInfo.size)}）。\n${syncNote}`);
+            return boundText(`已续传 ${local} → ${remote}（追加 ${formatSize(localSize - start)}）。${compatibilityNote}\n${syncNote}`);
           }
           throw new Error(`远端 ${remote} 大小 ${formatSize(remoteInfo.size)} 大于本地 ${formatSize(localSize)}：resume 续传必然拼接出错误内容，请改为覆盖上传（resume:false）。`);
         }
       }
-      if (progress && Number.isFinite(localSize) && localSize > 0) {
-        const counter = new CountTransform((sent) => progress.line(`上传 ${formatSize(sent)}/${formatSize(localSize)}`));
-        createReadStream(local).pipe(counter);
-        await client.put(counter, remote);
-        progress.line(`上传 ${formatSize(localSize)}/${formatSize(localSize)}`, true);
-      } else {
-        await client.put(local, remote);
+
+      let compatibilityNote = '';
+      let needSerialFallback = !Number.isFinite(localSize) || localSize <= 0 || typeof client.fastPut !== 'function';
+      if (!needSerialFallback) {
+        try {
+          await raceAbort(client.fastPut(local, remote, {
+            concurrency: writeConcurrency,
+            chunkSize,
+            step: (total, _chunk, totalSize) => {
+              if (progress) progress.line(`上传 ${formatSize(total)}/${formatSize(totalSize ?? localSize)}`);
+            },
+          }), spec.signal);
+          await raceAbort(verifyRemoteUploadSize(client, remote, localSize), spec.signal, () => {
+            void closeClient(client);
+          });
+          if (progress) progress.line(`上传 ${formatSize(localSize)}/${formatSize(localSize)}`, true);
+        } catch (fastPutError) {
+          if (fastPutError?.aborted || spec.signal?.aborted) throw fastPutError;
+          needSerialFallback = true;
+          compatibilityNote = '\nfastPut 并行上传失败，已回退串行兼容模式。';
+        }
       }
+      if (needSerialFallback) {
+        if (progress && Number.isFinite(localSize) && localSize > 0) {
+          const counter = new CountTransform((sent) => progress.line(`上传 ${formatSize(sent)}/${formatSize(localSize)}`));
+          const source = createReadStream(local);
+          source.pipe(counter);
+          await raceAbort(client.put(counter, remote), spec.signal, () => {
+            source.destroy();
+          });
+          progress.line(`上传 ${formatSize(localSize)}/${formatSize(localSize)}`, true);
+        } else {
+          await client.put(local, remote);
+        }
+        if (Number.isFinite(localSize)) {
+          await raceAbort(verifyRemoteUploadSize(client, remote, localSize), spec.signal, () => {
+            void closeClient(client);
+          });
+        }
+      }
+      ensureNotAborted(spec.signal);
       const syncNote = await syncUploadPermissions(client, remote, snapshot);
-      return `已上传 ${local} → ${remote}（约 ${Math.round((sizeMB ?? 0) * 10) / 10}MB）。\n${syncNote}`;
+      return `已上传 ${local} → ${remote}（约 ${Math.round((sizeMB ?? 0) * 10) / 10}MB）。${compatibilityNote}\n${syncNote}`;
     }
     case 'download': {
       const maxBytes = Number.isFinite(spec.maxBytes) && spec.maxBytes > 0 ? spec.maxBytes : undefined;
@@ -514,10 +817,14 @@ export async function runSftpOperation(spec) {
       spec.signal,
       () => { void closeClient(client); },
     );
-    const text = await raceAbort(runClientOperation(client, spec), spec.signal, () => { void closeClient(client); });
+    // 并行续传自行处理中止，并在关闭句柄前恢复远端长度；外层立即断连会剥夺恢复机会。
+    const ownsAbortSignal = spec.operation === 'upload' && spec.resume === true && supportsParallelResume(client);
+    const text = ownsAbortSignal
+      ? await runClientOperation(client, spec)
+      : await raceAbort(runClientOperation(client, spec), spec.signal, () => { void closeClient(client); });
     return { ok: true, text: boundText(maskSecrets(maskCredentialText(text, spec.credential))) };
   } catch (err) {
-    if ((spec.signal && spec.signal.aborted) || (err && err.aborted)) {
+    if (((spec.signal && spec.signal.aborted) || (err && err.aborted)) && !err?.restoreFailure) {
       return { ok: false, aborted: true, message: 'SFTP 操作已取消（收到中止信号），未完成。' };
     }
     const raw = String((err && err.message) || err);

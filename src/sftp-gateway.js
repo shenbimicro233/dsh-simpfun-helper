@@ -50,6 +50,18 @@ function applyTransferPoolMax(config, pool) {
   }
 }
 
+/** 每次上传操作读取单文件并行参数快照；非法/不可读时由 SFTP 客户端回默认。 */
+function resolveUploadTuning(config) {
+  try {
+    return {
+      uploadWriteConcurrency: readVolatile(config && config.sftpUploadWriteConcurrency),
+      uploadChunkSizeBytes: readVolatile(config && config.sftpUploadChunkSizeBytes),
+    };
+  } catch {
+    return {};
+  }
+}
+
 /** simpfun_sftp 支持的操作 id（免审批名单粒度为 sftp:<operation>）。 */
 export const SFTP_OPERATION_IDS = ['list', 'read', 'stat', 'write', 'edit', 'mkdir', 'delete', 'rename', 'chmod', 'upload', 'download', 'archive', 'unarchive'];
 
@@ -447,7 +459,7 @@ async function validateOperationArgs(operation, args) {
 }
 
 /** 执行单个 SFTP 操作（in-process ssh2-sftp-client；假定凭据已就绪）。 */
-async function runOperation({ operation, check, credential, signal, clientFactory, onProgress }) {
+async function runOperation({ operation, check, credential, signal, clientFactory, onProgress, uploadWriteConcurrency, uploadChunkSizeBytes }) {
   return runSftpOperation({
     operation,
     remote: check.remote,
@@ -467,6 +479,8 @@ async function runOperation({ operation, check, credential, signal, clientFactor
     signal,
     clientFactory,
     onProgress,
+    uploadWriteConcurrency,
+    uploadChunkSizeBytes,
   });
 }
 
@@ -491,6 +505,7 @@ export async function executeSftpWork(ctx, config, deps, prepared, signal, hooks
   const { operation, instanceId, check, credential, permissionNote, persistNote, audit, clientFactory } = prepared;
   const onProgress = typeof hooks.onProgress === 'function' ? hooks.onProgress : null;
   const onItem = typeof hooks.onItem === 'function' ? hooks.onItem : null;
+  const uploadTuning = operation === 'upload' ? resolveUploadTuning(config) : {};
   const executableFiles = check.executable ?? check.batch?.files;
   const runWith = (cred) => (check.batch
     ? runSftpBatchUpload({
@@ -510,6 +525,7 @@ export async function executeSftpWork(ctx, config, deps, prepared, signal, hooks
       signal,
       clientFactory,
       onProgress,
+      ...uploadTuning,
     }));
   let result = await runWith(credential);
   if (result && result.refused) {
