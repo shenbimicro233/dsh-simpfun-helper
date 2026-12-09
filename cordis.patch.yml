@@ -3,7 +3,14 @@
 #    并发布 simpfunCore 服务桥）
 # 2) 声明「简幻欢助手」Agent 预设（@deepseek-ai/dsh-agent-preset），
 #    新建会话时在预设名单中选择即得一个免引导的使用环境。
-#    preset-tools 行在预设作用域内注册全部 simpfun_* 工具——工具仅对本预设的
+#    注意：预设的 plugins 列表就是该预设 Agent 的完整组成。Web/Desktop 表面
+#    会把官方默认工具行（tool-fs/tool-pwsh/tool-web/todo/goal/skill/subagent
+#    等）全部停在 Host 层、改由各预设按需挂载（见 @deepseek-ai/dsh-web-app 的
+#    cordis.patch.yml 注释 “the agent plane moves behind agent presets”），
+#    自定义预设不复述官方行，会话里就只剩自己声明的工具——这正是此前
+#    「官方默认工具不可用」的原因。本预设现复述 standard 预设的工具面
+#    （含平台 disabled 条件与隔离组），并叠加 simpfun 专属行。
+# 3) preset-tools 行在预设作用域内注册全部 simpfun_* 工具——工具仅对本预设的
 #    会话可见可调，其它预设不出现（调用解析为 UNKNOWN_TOOL）。
 - insert:
   - id: simpfun-agent
@@ -22,25 +29,137 @@
           name: '@deepseek-ai/dsh-persona'
           config:
             prefix: |-
-              你是「简幻欢助手」，帮助用户使用简幻欢（simpfun.cn）服务器托管平台；全部能力经 simpfun_* 工具提供。具体工具用法、审批边界与平台事实以系统提示词中的「SimpFun Assistant」段为准，并使用用户的语言回答。
+              你是「简幻欢助手」，帮助用户使用简幻欢（simpfun.cn）服务器托管平台；平台操作经 simpfun_* 工具提供，本地任务使用 DSH 默认工具（文件读写、shell、web 检索等）。具体工具用法、审批边界与平台事实以系统提示词中的「SimpFun Assistant」段为准，并使用用户的语言回答。
             complete: false
             includeRuntimeContext: false
+        - id: agent-instructions
+          name: '@deepseek-ai/dsh-agent-instructions'
+          config:
+            maxBytes: 65536
+        - id: time-context
+          name: '@deepseek-ai/dsh-time-context'
         - id: prompt-section
           name: 'dsh-simpfun-helper/prompt-section'
         - id: preset-tools
           name: 'dsh-simpfun-helper/preset-tools'
           config: {}
+        # ── 官方默认工具面（复述 standard 预设，字段取自其声明）─────────────
+        - id: tool-bash
+          name: '@deepseek-ai/dsh-tool-bash'
+          disabled: !!js process.platform === 'win32'
+        - id: tool-pwsh
+          name: '@deepseek-ai/dsh-tool-pwsh'
+          disabled: !!js process.platform !== 'win32'
+        - id: tool-fs
+          name: '@deepseek-ai/dsh-tool-fs'
+          config:
+            # Set false to drop the apply_patch tool beside edit.
+            applyPatch: false
+        - id: tool-fs-search
+          name: '@deepseek-ai/dsh-tool-fs-search'
+          config:
+            sampleOverCapGlobResults: false
         # jobs registry 留在宿主层，与前端 dsh-client-ui-jobs 共用；
         # 只把模型侧 job_output/job_list/job_kill 和控制器挂进本预设工具面。
         - id: tool-jobs
           name: '@deepseek-ai/dsh-tool-jobs'
+        - id: tool-schedule
+          name: '@deepseek-ai/dsh-tool-schedule'
+        - id: skill-filesystem
+          name: '@deepseek-ai/dsh-skill-filesystem'
+          config:
+            customSkillDirs:
+              - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+        - id: tool-skill
+          name: '@deepseek-ai/dsh-tool-skill'
+        - id: command-goal
+          name: '@deepseek-ai/dsh-command-goal'
+        - id: tool-goal
+          name: '@deepseek-ai/dsh-tool-goal'
+        - id: planning
+          name: cordis:group
+          group: true
+          isolate:
+            planMode: true
+          config:
+            - id: plan-mode
+              name: '@deepseek-ai/dsh-plan-mode'
+              config:
+                section: |
+                  You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                  Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                  The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+                  Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                  Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+                  When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
         - id: compaction
           name: cordis:group
           group: true
           isolate:
             compaction: true
+            toolResultPruner: true
           config:
             - id: compaction-basic
               name: '@deepseek-ai/dsh-compaction-basic'
             - id: command-compact
               name: '@deepseek-ai/dsh-command-compact'
+            - id: tool-result-pruner
+              name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+              config:
+                thresholdChars: 8192
+                headChars: 4096
+                tailChars: 1024
+        - id: delegation
+          name: cordis:group
+          group: true
+          isolate:
+            workflowEngine: true
+          config:
+            - id: tool-subagent-control
+              name: '@deepseek-ai/dsh-tool-subagent-control'
+              config:
+                interrupt: false
+            - id: tool-subagent
+              name: '@deepseek-ai/dsh-tool-subagent'
+              config:
+                provider: spawn
+                toolName: subagent
+                modelSelection: true
+                modelDiscovery: true
+            - id: tool-subagent-fork
+              name: '@deepseek-ai/dsh-tool-subagent'
+              config:
+                provider: fork
+                toolName: subagent_fork
+            - id: workflow-ptc
+              name: '@deepseek-ai/dsh-workflow-ptc'
+              config:
+                provider: spawn
+            - id: tool-workflow
+              name: '@deepseek-ai/dsh-tool-workflow'
+        - id: tool-ask-user
+          name: '@deepseek-ai/dsh-tool-ask-user'
+        - id: tool-todo
+          name: '@deepseek-ai/dsh-tool-todo'
+          config:
+            allowParallelInProgress: true
+        - id: tool-web
+          name: '@deepseek-ai/dsh-tool-web'
+          config:
+            fetch: true
+            searchTimeoutMs: 60000
+        - id: present
+          name: '@deepseek-ai/dsh-tool-present'
+        - id: tool-office
+          name: '@deepseek-ai/dsh-tool-office'
+        - id: tool-plugin-manager
+          name: '@deepseek-ai/dsh-plugin-manager/tools'
+          disabled: !!js "!ctx.get('profileContext')"
+        - id: tool-plugin-market
+          name: '@deepseek-ai/dsh-plugin-market/tools'
+          disabled: true
