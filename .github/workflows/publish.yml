@@ -1,0 +1,43 @@
+# 发布流水线：推送 v* 版本 tag 时自动发布到 npm（也可在 Actions 页手动触发）。
+#
+# 认证方式：npm Trusted Publishing（OIDC），无需 NPM_TOKEN secret。
+# 前置条件：在 npmjs.com 该包的 Settings → Publishing access 中连接仓库
+#   shenbimicro233/dsh-simpfun-helper 与本文件（publish.yml）。
+# 若在 npm 侧配置了 Environment，请在本 job 上加 environment: <名称>。
+#
+# 注意：test/ 未入库（.gitignore），本流水线不跑测试；
+# 发布前请本地先 pnpm run lint && pnpm run typecheck && pnpm test。
+name: Publish to npm
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: # 手动触发：发布 package.json 当前版本，无需打 tag
+
+permissions:
+  id-token: write # Trusted Publishing / provenance 必需
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24 # 自带 npm ≥ 11.5.1（Trusted Publishing 最低要求）
+          registry-url: https://registry.npmjs.org
+
+      - name: 校验发布目标版本
+        run: >-
+          node -e "const p=require('./package.json');
+          const ref=process.env.GITHUB_REF||'';
+          const tag=ref.startsWith('refs/tags/')?ref.slice('refs/tags/'.length):null;
+          if(tag&&p.version!==tag.slice(1)){throw new Error('tag '+tag+' 与 package.json 版本 '+p.version+' 不一致，请先在 package.json bump 版本再打 tag');}
+          console.log('将发布版本：'+p.version)"
+
+      - name: 预览将发布的文件
+        run: npm pack --dry-run
+
+      - run: npm publish --provenance --access public
