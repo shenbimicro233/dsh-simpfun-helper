@@ -1,6 +1,6 @@
 {
   "name": "dsh-simpfun-helper",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "description": "Unofficial DeepSeek Harness (DSH) plugin for the SimpFun (simpfun.cn) server hosting platform: instance management, SFTP file operations, and community docs search.",
   "license": "MIT",
   "repository": {
