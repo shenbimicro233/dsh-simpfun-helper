@@ -13,7 +13,7 @@ export function registerInstancesTool(ctx, config, deps) {
   ctx.tools.register(defineTool({
     name: 'simpfun_instances',
     description:
-      '列出简幻欢账号下的全部实例（id、名称、实例状态码（0 通常为正常）、CPU/内存/磁盘规格、创建与最近付费时间）。只读操作；其他实例类工具所需的实例 ID 均来自本列表。',
+      'List all SimpFun instances on this account with ID, name, state code (0 usually means normal), CPU, RAM, disk, creation and last payment times. Use these IDs as instanceId in other tools. Read-only.',
     parameters: {},
     output: {
       schema: { type: 'string' },

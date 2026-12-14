@@ -56,18 +56,6 @@ function createJobBridge(job) {
   return { updateProgress, append, lineCount: () => lineCount };
 }
 
-/** 校验可选传输池形态：缺少 acquire/release 时按无池处理。 */
-function resolvePool(pool) {
-  return pool && typeof pool.acquire === 'function' && typeof pool.release === 'function' ? pool : null;
-}
-
-/** 排队等待时的进度行（池暴露计数时附带使用量）。 */
-function waitingLine(pool) {
-  const used = typeof pool.activeCount === 'function' ? pool.activeCount() : '';
-  const max = typeof pool.getMax === 'function' ? pool.getMax() : '';
-  return used === '' || max === '' ? '等待并发槽位…' : `等待并发槽位（${used}/${max} 使用中）…`;
-}
-
 /** killed 终态的 detail 文案（取消原因脱敏有界）。 */
 function killedDetail(reason) {
   const clean = maskSecrets(String(reason ?? '')).slice(0, 200);
@@ -78,7 +66,7 @@ function killedDetail(reason) {
  * 启动后台任务：组装 JobSpec 注册到 jobs；run() 返回 { cancel, done }，
  * done 在执行体（含连接关闭/临时文件/槽位释放）settle 后映射为 JobOutcome。
  */
-function startBackgroundJob(jobs, prepared, exec, kind, onProgress, pool) {
+function startBackgroundJob(jobs, prepared, exec, kind, onProgress) {
   if (!jobs || typeof jobs.start !== 'function') {
     return { ok: false, degraded: true, reason: 'jobs-unavailable' };
   }
@@ -109,29 +97,15 @@ function startBackgroundJob(jobs, prepared, exec, kind, onProgress, pool) {
         }
       }
     };
-    let slotHeld = false;
     const done = (async () => {
       try {
-        if (pool) {
-          // 只有真正排队等待时才写进度行：槽位立即可得时避免无意义的「等待并发槽位」噪音。
-          const acquirePromise = pool.acquire(controller.signal);
-          let acquiredImmediately = false;
-          acquirePromise.then(
-            () => { acquiredImmediately = true; },
-            () => { acquiredImmediately = true; },
-          );
-          await Promise.resolve();
-          if (!acquiredImmediately) routeProgress(waitingLine(pool));
-          await acquirePromise;
-          slotHeld = true;
-        }
         const result = await execute({
           signal: controller.signal,
           job: bridge,
           updateProgress: routeProgress,
           append: bridge.append,
         });
-        if (controller.signal.aborted) {
+        if (controller.signal.aborted || result?.aborted) {
           const partial = result && typeof result === 'object' ? (result.text ?? result.message ?? '') : '';
           return { status: 'killed', detail: killedDetail(cancelReason), result: bounded(partial, BACKGROUND_OUTPUT_LIMIT_BYTES) };
         }
@@ -147,14 +121,6 @@ function startBackgroundJob(jobs, prepared, exec, kind, onProgress, pool) {
         }
         const message = bounded((err && err.message) || err, BACKGROUND_OUTPUT_LIMIT_BYTES);
         return { status: 'failed', detail: message, result: message };
-      } finally {
-        if (slotHeld && pool) {
-          try {
-            pool.release();
-          } catch {
-            // 池已销毁：槽位随之作废
-          }
-        }
       }
     })();
     return {
@@ -185,12 +151,12 @@ function startBackgroundJob(jobs, prepared, exec, kind, onProgress, pool) {
   }
 }
 
-/** 启动 SFTP 后台任务（kind sftp）；prepared.pool 为可选传输信号量。 */
+/** 启动 SFTP 后台任务，连接名额由执行器管理。 */
 export function startSftpBackgroundJob(jobs, prepared, exec, onProgress) {
-  return startBackgroundJob(jobs, prepared, exec, 'sftp', onProgress, resolvePool(prepared && prepared.pool));
+  return startBackgroundJob(jobs, prepared, exec, 'sftp', onProgress);
 }
 
 /** 启动终端后台任务（kind terminal）；无传输信号量。 */
 export function startTerminalBackgroundJob(jobs, prepared, exec, onProgress) {
-  return startBackgroundJob(jobs, prepared, exec, 'terminal', onProgress, null);
+  return startBackgroundJob(jobs, prepared, exec, 'terminal', onProgress);
 }

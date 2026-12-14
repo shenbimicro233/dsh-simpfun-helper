@@ -29,7 +29,7 @@ export function registerLoginTools(ctx, config, deps, bridge) {
   ctx.tools.register(defineTool({
     name: 'simpfun_login',
     description:
-      '登录简幻欢账号：发起后用户在 DSH 设置面板「简幻欢」标签页的页内表单输入账号密码完成授权（无需打开任何弹窗或外部页面）。首次使用、未登录或凭据失效时调用；已登录时直接返回无需重复登录。',
+      'Start SimpFun sign-in on first use, after logout or when credentials expire. The user enters credentials in the SimpFun tab of DSH Settings, without a popup or external page. Valid sessions return immediately.',
     parameters: {},
     output: {
       schema: { type: 'string' },

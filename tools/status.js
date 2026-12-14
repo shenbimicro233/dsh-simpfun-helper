@@ -22,7 +22,7 @@ const STATUS_LABELS = {
 export function registerStatusTools(ctx, config, deps) {
   ctx.tools.register(defineTool({
     name: 'simpfun_status',
-    description: '查看简幻欢账号登录与凭据状态：是否已登录、账号、uid、凭据有效性、上次校验时间与后续建议。纯本地查询，不访问简幻欢服务。',
+    description: 'Check local SimpFun sign-in status, account, UID, credential validity, last check and next steps. Makes no network requests.',
     parameters: {},
     output: {
       schema: { type: 'string' },

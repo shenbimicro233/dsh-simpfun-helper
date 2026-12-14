@@ -5,9 +5,10 @@
  * 在「简幻欢助手」Agent 预设作用域内注册全部工具（见 cordis.patch.yml 的 preset-tools 行），
  * 因此其它预设的会话看不到也无法调用这些工具。
  */
+import { TRANSFER_DEFAULTS } from './src/transfer-settings.js';
 import Schema from '@deepseek-ai/schemastery';
 import { readVolatile } from './src/config.js';
-import { DEFAULT_DOCS_ONLINE_INDEX_URL, DEFAULT_DOCS_ONLINE_TTL_MS } from './src/docs-online.js';
+import { DEFAULT_DOCS_ONLINE_INDEX_URL } from './src/docs-online.js';
 import { createApiClient } from './src/api-client.js';
 import { readApiTokenRecord } from './src/credentials.js';
 import { createLoginWebBridge } from './src/login-web.js';
@@ -27,14 +28,13 @@ export const Config = Schema.object({
   requestTimeoutMs: Schema.number().default(30000).volatile().description('API 请求超时（毫秒）'),
   checkIntervalMs: Schema.number().default(43200000).volatile().description('凭据周期校验间隔（毫秒，默认 12 小时）'),
   autoApprovedOperations: Schema.array(Schema.string()).default([]).volatile().description('受限模式下持久授权的变更/SFTP/终端操作 id（跨会话共享、可撤销；如 power、sftp:write、terminal:exec:12345；路径、命令和单次选择不入名单；DSH 会话审批策略决定能否询问，Full access 由 DSH 权限直通）'),
-  sftpBatchMaxFiles: Schema.number().default(50).volatile().description('受限模式下 SFTP 单批文件数上限；Full access 不受插件额度限制'),
-  sftpBatchMaxMB: Schema.number().default(256).volatile().description('受限模式下 SFTP 单批总大小上限（MB）；Full access 不受插件额度限制'),
-  sftpMaxConcurrentTransfers: Schema.number().default(2).volatile().description('SFTP 并发上传/下载数上限（≥1；超限传输在后台任务中排队等待）'),
-  sftpUploadWriteConcurrency: Schema.number().default(64).volatile().description('单个 SFTP 上传保持的并行 WRITE 请求数（默认 64；范围 1–256，影响单文件吞吐）'),
-  sftpUploadChunkSizeBytes: Schema.number().default(32768).volatile().description('单个 SFTP 上传 WRITE 块大小（字节，默认 32768；范围 1024–1048576）'),
+  sftpBatchMaxFiles: Schema.number().default(TRANSFER_DEFAULTS.sftpBatchMaxFiles).volatile().description('受限模式下 SFTP 单批文件数上限；Full access 不受插件额度限制'),
+  sftpBatchMaxMB: Schema.number().default(TRANSFER_DEFAULTS.sftpBatchMaxMB).volatile().description('受限模式下 SFTP 单批总大小上限（MB）；Full access 不受插件额度限制'),
+  sftpMaxConcurrentTransfers: Schema.number().default(TRANSFER_DEFAULTS.sftpMaxConcurrentTransfers).volatile().description('SFTP 并发连接上限（≥1，批量上传、下载和删除共享连接名额）'),
+  sftpUploadWriteConcurrency: Schema.number().default(TRANSFER_DEFAULTS.sftpUploadWriteConcurrency).volatile().description('单个 SFTP 上传保持的并行 WRITE 请求数（默认 64；范围 1–256，影响单文件吞吐）'),
+  sftpUploadChunkSizeBytes: Schema.number().default(TRANSFER_DEFAULTS.sftpUploadChunkSizeBytes).volatile().description('单个 SFTP 上传 WRITE 块大小（字节，默认 32768；范围 1024–1048576）'),
   localFileRoots: Schema.array(Schema.string()).default([]).volatile().description('受限模式下 SFTP 上传/下载允许的本地根目录（空=内置工作区/桌面/下载；Full access 不受插件目录限制；路径经 realpath 解析）'),
   docsOnlineBase: Schema.string().default(DEFAULT_DOCS_ONLINE_INDEX_URL).volatile().description('在线维基索引文档的完整 HTTPS URL（配置是什么就取什么，不自动改写；单页取其所在目录 llms.mdx；须 HTTPS、不含凭据）'),
-  docsOnlineTtlMs: Schema.number().default(DEFAULT_DOCS_ONLINE_TTL_MS).volatile().description('在线索引/页面缓存有效期（毫秒）'),
 });
 
 /** 激活内核：组装依赖、挂载 Host 职责并发布 simpfunCore 服务桥。 */

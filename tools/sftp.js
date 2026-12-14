@@ -3,7 +3,8 @@
  * Full access 与受限会话由网关按当前权限策略分流。
  */
 
-import { executeSftp, isConcurrencySafeSftp } from '../src/sftp-gateway.js';
+import { executeSftp, isConcurrencySafeSftp, SFTP_OPERATION_IDS } from '../src/sftp-gateway.js';
+import { SFTP_MAX_ITEMS } from '../src/sftp-transfer.js';
 
 /** 工具名（cordis/dsh 展示用）。 */
 const TOOL_NAME = 'simpfun_sftp';
@@ -14,38 +15,49 @@ export async function registerSftpTools(ctx, config, deps) {
   ctx.tools.register(defineTool({
     name: TOOL_NAME,
     description: [
-      '通过 SFTP 文件通道网关管理简幻欢实例文件（in-process ssh2-sftp-client 库执行，无本地可执行文件/子进程；连接目标取自实例凭据记录，不可指定主机）。',
-      '操作：list 列目录 / read 读文件（≤32KB/≤200 行）/ stat 查询单路径元数据（免审批）/ write 写文件（content ≤1MB）/',
-      'edit 编辑远程文件（oldString 字面替换，默认须唯一匹配，replaceAll: true 全部替换）/ mkdir / delete / rename / chmod 修改权限（3–4 位八进制 mode）/',
-      'upload 本地上传（localPath 可为文件或目录：目录按递归清单整批确认/执行，成功后自动按权威 start.sh 同步属主与权限：/start.sh → /home/container/start.sh 候选顺序，缺失则注明未同步、不猜默认值）/',
-      'download 下载到本地（archive/unarchive 本版本暂不支持，调用会得到明确提示）。',
-      '所有操作默认转入 DSH 后台任务执行：工具调用立即返回任务 id，进度与结果经任务输出环送达，完成时自动通知；可用 job_output 读取、job_list 查看、job_kill 取消。传 background:false 改为同步执行并直接返回结果文本。',
-      'upload/download 支持 resume:true 断点续传：下载续写同目录 .simpsftp.part 临时文件（等长直接收尾、不足续写尾部、超长截断重下、失败保留临时文件）；上传对远端较小文件续写尾部（等长跳过并同步权限、远端更大拒绝）。resume 只按字节偏移续传，不校验远端半截内容与本地前缀一致；同一目标路径的并发传输冲突不保证。',
-      'upload/download 可与其它工具调用并行执行；同时进行的传输数受 sftpMaxConcurrentTransfers 限制（默认 2），超限任务在后台排队等待（进度行可见）。',
-      'list/read/stat 为只读操作，免插件确认。普通 Full access 会话（danger-full-access + never）下，全部已支持操作直接执行，绕过 localFileRoots、免审批名单、选文件、覆盖确认及传输配额；仍校验参数、登录、凭据和文件/服务器实际错误。',
-      '其他会话按 DSH 当前审批与文件策略处理：受限传输（单文件或整批）受 localFileRoots、sftpBatchMaxFiles/sftpBatchMaxMB 约束并逐次整批确认。configured 目录外的文件/目录也可上传，但需要用户按一次性授权卡确认（绑定本次的来源、大小、目标实例与远程路径，不写入免审批名单；换文件/目标/会话需重新确认，执行前会复核文件未变化）。执行时按批准清单重扫源目录：新增或已变化的文件不传输并如实报告；目录清单外的符号链接不传输。',
-      '受限下载在确认卡披露覆盖情况（将覆盖已有文件/新建），远端大小先按配额预检、传输中逐字节计数；写入走同目录临时文件，失败或取消时本地目标保持不变。',
-      '下载还必须在 DSH 原生可写范围与插件目录的交集中，read-only 会话拒绝下载；never 不弹出插件确认框。',
-      'SFTP upload/download 始终只按本次操作授权，不使用持久免审批条目；其他变更可按 sftp:<operation> 授权，路径不会写入名单。',
-      '连接被拒/认证失败会自动刷新凭据重试一次。受限会话的审批卡仍在工具调用内先行完成，确认后才创建后台任务。',
+      'Manage SimpFun instance files over in-process SFTP. The instance determines the host. No subprocess or custom host.',
+      'For upload, download or delete, combine all targets with the same instance, operation, and authorization scope in one items array. Even a single target requires items. Never mix in top-level paths. Avoid duplicate or overlapping targets.',
+      'upload accepts files and recursive directories together, preserving relative paths. It can overwrite files and syncs owner and mode from /start.sh or /home/container/start.sh in that order. If missing, it reports skipped sync without guessing defaults.',
+      'download takes individual files only. delete permanently removes exact regular files or empty directories only. No recursion, links, root or home directory deletion.',
+      'Batches share sftpMaxConcurrentTransfers slots (default 2) and may queue. Deletes run exclusively per instance. Items can finish out of order or partially succeed without rollback. Check unknown results remotely before retrying. Avoid concurrent transfers to the same path.',
+      'With resume, uploads append missing bytes, skip equal sizes but sync permissions, and reject larger remote files. Downloads continue .simpsftp.part, finalize equal sizes, restart oversized parts and keep partial data on failure. Byte offsets do not verify matching prefixes.',
+      'Other operations use remotePath without items. list, read (32 KiB, 200 lines) and stat need no approval. write overwrites text, edit replaces literals, mkdir creates directories, rename moves paths and chmod changes mode. archive and unarchive are unsupported.',
+      'Ordinary Full access (danger-full-access + never, excluding auto) bypasses plugin grants, roots, prompts and transfer quotas. Input, login, credentials and file/server checks still apply. Other sessions follow DSH policy. never cannot prompt.',
+      'Restricted transfers and multi-item deletes require one approval per batch before job creation. Persistent sftp:<operation> grants can cover other changes, without storing paths. Transfers enforce sftpBatchMaxFiles and sftpBatchMaxMB across the batch.',
+      'Uploads outside localFileRoots need one-time approval bound to sources, sizes, instance and targets. New or changed files and unlisted links are skipped. Restricted downloads disclose overwrites, require both localFileRoots and DSH write access, and check sizes before and during transfer. Each download replaces its destination only on success.',
+      'Connection or authentication refusal may trigger one credential refresh before work begins. Background jobs return an ID and notify on completion. Use job_output for progress and results, job_list to list jobs and job_kill to cancel.',
     ].join('\n'),
     parameters: {
       operation: {
         type: 'string',
-        description: '操作类型',
-        enum: ['list', 'read', 'stat', 'write', 'edit', 'mkdir', 'delete', 'rename', 'chmod', 'upload', 'download', 'archive', 'unarchive'],
+        required: true,
+        description: 'One operation for the entire call.',
+        enum: [...SFTP_OPERATION_IDS],
       },
-      instanceId: { type: 'string', description: '目标实例 ID（serverid，1–16 位数字字符串）' },
-      remotePath: { type: 'string', description: '远程路径（posix 风格；拒绝 ".." 段）' },
-      localPath: { type: 'string', description: '本地文件路径（upload/download 用）' },
-      content: { type: 'string', description: '写入的文件内容（仅 write 用，≤1MB）' },
-      toPath: { type: 'string', description: '新路径（rename/归档目标用）' },
-      mode: { type: 'string', description: '目标权限（3–4 位八进制字符串，如 0755；仅 chmod 用）' },
-      oldString: { type: 'string', description: '待替换的原文（非空；默认必须唯一出现；仅 edit 用）' },
-      newString: { type: 'string', description: '替换后的新文（可为空串即删除；仅 edit 用）' },
-      replaceAll: { type: 'boolean', description: 'true 时替换全部出现（默认 false；仅 edit 用）' },
-      background: { type: 'boolean', description: '默认 true：转入 DSH 后台任务执行（立即返回任务 id，完成自动通知）；false：同步执行并直接返回结果文本' },
-      resume: { type: 'boolean', description: '默认 false；true 时启用断点续传（仅 upload/download 生效，其它操作传了照旧忽略）' },
+      instanceId: { type: 'string', required: true, description: 'Instance ID (serverid) from simpfun_instances, 1-16 digits.' },
+      items: {
+        type: 'array',
+        description: `Required only for upload, download and delete. Submit 1-${SFTP_MAX_ITEMS} explicit items, even for one path. Omit for all other operations.`,
+        items: {
+          type: 'object',
+          description: 'Use {remotePath} for delete or {remotePath, localPath} for upload and download.',
+          additionalProperties: false,
+          properties: {
+            remotePath: { type: 'string', required: true, description: 'Exact remote POSIX path. No .. segments, NUL, * or ?.' },
+            localPath: { type: 'string', description: 'Required for upload (source file or directory) and download (destination file). Forbidden for delete.' },
+          },
+        },
+      },
+      remotePath: { type: 'string', description: 'POSIX path for operations without items (list defaults to /). No .. segments, NUL, * or ?.' },
+      localPath: { type: 'string', description: 'Forbidden at the top level. Use items[].localPath for transfers.' },
+      content: { type: 'string', description: 'Required file text for write, up to 1,048,576 characters.' },
+      toPath: { type: 'string', description: 'Destination POSIX path for rename.' },
+      mode: { type: 'string', description: 'chmod permissions as 3-4 octal digits, e.g. 0755.' },
+      oldString: { type: 'string', description: 'Nonempty literal to edit, unique by default, up to 1,048,576 characters.' },
+      newString: { type: 'string', description: 'Literal replacement for edit, up to 1,048,576 characters. Empty or omitted deletes the match.' },
+      replaceAll: { type: 'boolean', description: 'Replace all literal matches for edit (default false).' },
+      background: { type: 'boolean', description: 'Run as a DSH job by default. Set false to wait for text output. Falls back to synchronous execution if jobs are unavailable.' },
+      resume: { type: 'boolean', description: 'Resume the entire upload or download batch by byte offset (default false). Ignored otherwise.' },
     },
     output: {
       schema: { type: 'string' },

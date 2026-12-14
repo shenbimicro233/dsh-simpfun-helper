@@ -13,12 +13,12 @@ export function registerInstanceTool(ctx, config, deps) {
   ctx.tools.register(defineTool({
     name: 'simpfun_instance',
     description:
-      '查看单个实例详情（运行状态、资源占用、游戏信息、默认地址、端口分配、钻石与流量等）。渲染包含端口分配列表——设置主端口（simpfun_set_main_port）需使用其中对应条目的 id 作为 port_id。只读操作。',
+      'Read instance runtime status, resource usage, game info, default address, port allocations, diamonds and traffic. For simpfun_action set_main_port, pass the allocation ID as params.portId.',
     parameters: {
       instanceId: {
         type: 'string',
         required: true,
-        description: '实例 ID（simpfun_instances 列表中的 id）',
+        description: 'Instance ID (serverid) from simpfun_instances.',
       },
     },
     output: {

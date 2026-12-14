@@ -1,14 +1,13 @@
 /**
  * simpfun_docs_search 工具定义（在线-only 文档源）。
  * 检索只走在线简幻欢社区维基 llms.txt 索引；
- * 网络层经 DSH web 能力缝（ctx.web.fetch），刷新失败时降级返回缓存并标注原因。
+ * 网络层经 DSH web 能力缝（ctx.web.fetch），在线失败时直接报错。
  * 回答用户关于简幻欢的问题时，先用本工具检索，再引用来源文档作答。
  */
 
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
   DEFAULT_DOCS_ONLINE_INDEX_URL,
-  DEFAULT_DOCS_ONLINE_TTL_MS,
   fetchOnlineIndex,
   readDocsToolValue,
   searchOnlineIndex,
@@ -17,20 +16,13 @@ import {
 const SEARCH_LIMIT_MAX = 10;
 const SEARCH_LIMIT_DEFAULT = 5;
 
-/**
- * 渲染在线索引检索结果；不含正文，并给出读全文指引与署名。
- * 降级缓存时头部标注抓取时间与本次刷新失败原因。
- */
+/** 渲染在线索引检索结果；不含正文，并给出读全文指引与署名。 */
 function renderOnlineSearch(args, index, searchResult) {
   const lines = [
     '来源：简幻欢社区维基（CC BY-NC-SA 4.0）',
     `索引：${index.url}`,
+    '抓取时间：' + index.fetchedAt,
   ];
-  if (index.stale) {
-    lines.push(`缓存内容（抓取时间：${index.fetchedAt}）；本次在线刷新失败（原因：${index.staleReason}）。`);
-  } else {
-    lines.push(`抓取时间：${index.fetchedAt}`);
-  }
   if (index.truncated) lines.push('注意：索引内容被截断，检索结果可能不完整。');
   lines.push('');
   lines.push(`检索“${args.query}”${args.category ? `（分类=${args.category}）` : ''}：在线维基命中 ${searchResult.total} 条${searchResult.truncated ? `，以下显示前 ${searchResult.results.length} 条` : ''}。`);
@@ -54,25 +46,24 @@ export function docsSearchTool(deps) {
   const resolveWeb = () => readDocsToolValue(deps?.readWeb, undefined);
   const readConfig = () => ({
     docsOnlineBase: readDocsToolValue(deps?.docsOnlineBase, DEFAULT_DOCS_ONLINE_INDEX_URL),
-    docsOnlineTtlMs: readDocsToolValue(deps?.docsOnlineTtlMs, DEFAULT_DOCS_ONLINE_TTL_MS),
   });
 
   return defineTool({
     name: 'simpfun_docs_search',
-    description: '在简幻欢文档源中按关键词检索（在线简幻欢社区维基 llms.txt 索引）。结果只含标题/路径/分类与来源标注，需要全文时调用 simpfun_docs_read。在线刷新失败时自动降级返回最近缓存并标注原因。',
+    description: 'Search the online SimpFun community wiki index (llms.txt) for titles, paths, categories and sources. Use simpfun_docs_read for page text. Fetches fresh content on every call and reports failures.',
     parameters: {
       query: {
         type: 'string',
         required: true,
-        description: '检索关键词，支持中英文混排（如“签到 积分”“Geyser 跨版本”）。',
+        description: 'Search keywords, including mixed Chinese and English.',
       },
       category: {
         type: 'string',
-        description: '可选；按索引 section 精确过滤。',
+        description: 'Optional exact index section filter.',
       },
       limit: {
         type: 'number',
-        description: `返回条数上限，默认 ${SEARCH_LIMIT_DEFAULT}，最大 ${SEARCH_LIMIT_MAX}。`,
+        description: `Result limit (default ${SEARCH_LIMIT_DEFAULT}, maximum ${SEARCH_LIMIT_MAX}).`,
       },
     },
     output: {

@@ -34,7 +34,7 @@ function stripWin32Prefix(p) {
 }
 
 /** 前缀比较键（Windows 下盘符大小写不敏感）。 */
-function pathKey(p) {
+export function pathKey(p) {
   const clean = stripWin32Prefix(p);
   return process.platform === 'win32' ? clean.toLowerCase() : clean;
 }

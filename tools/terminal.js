@@ -211,26 +211,23 @@ export async function registerTerminalTools(ctx, config, deps) {
   const { defineTool } = await import('@deepseek-ai/dsh-tools');
   ctx.tools.register(defineTool({
     name: 'simpfun_terminal',
-    description:
-      '实例终端（WebSocket 控制台）通道：operation=info 查看终端连接地址（token 不展示）；'
-      + 'operation=logs 拉取终端历史输出；operation=exec 向实例正在运行的服务器程序控制台发送一条命令'
-      + '（该控制台不是 shell：游戏内动作用游戏命令，如 Minecraft 广播用 say；shell 命令如 echo 对游戏无效）。'
-      + '发命令前宜先经 simpfun_instance 确认实例运行的游戏（game_info），并用 simpfun_onecmd_menu 查看该实例可用的一键命令。'
-      + '所有操作默认转入 DSH 后台任务执行：工具调用立即返回任务 id，完成时自动通知；可用 job_output 读取、job_list 查看、job_kill 取消。传 background:false 改为同步执行并直接返回结果文本。'
-      + 'exec 属任意命令执行：普通 Full access 会话直接执行；其他模式按 DSH 当前审批策略处理，never 不会弹出确认框。受限 ask 提供拒绝/允许/总是允许，其中总是允许只对当前实例的全部终端命令生效，授权键为 terminal:exec:<instanceId>，共享配置的会话均可见，可在设置页删除撤销；命令文本不写入名单。用户拒绝或确认通道不可用时不建立连接。'
-      + '受限会话的审批卡仍在工具调用内先行完成，确认后才创建后台任务。'
-      + 'waitMs（exec/logs 可选，800–8000）为收输出的静默窗口毫秒数。instanceId 为 1–16 位数字形式的实例 ID（serverid）。',
+    description: [
+      'Access the running server console over WebSocket. Check game_info with simpfun_instance and commands with simpfun_onecmd_menu. Use game commands such as Minecraft say. The console does not run shell commands like echo.',
+      'exec can change server state. Ordinary Full access runs directly. Otherwise DSH ask permits denial, one-time approval or a persistent grant. The never policy cannot prompt. Required approval precedes jobs and connections. Denial or unavailable approval prevents connection.',
+      'A persistent terminal:exec:<instanceId> grant covers ALL commands on that instance across sessions sharing settings. It stores no command text. Remove it in Settings to revoke.',
+      'Background jobs return an ID and notify on completion. Use job_output, job_list or job_kill to inspect output, list jobs or cancel.',
+    ].join('\n'),
     parameters: {
       operation: {
         type: 'string',
         required: true,
         enum: ['info', 'logs', 'exec'],
-        description: 'info=查看连接信息；logs=拉取历史输出；exec=按当前 DSH 会话权限执行一条命令',
+        description: 'info shows the address without the token, logs fetches history, exec sends one console command.',
       },
-      instanceId: { type: 'string', required: true, description: '目标实例 ID（serverid，1–16 位数字字符串）' },
-      command: { type: 'string', description: 'exec 必填：要在终端执行的一条命令（≤200 字符）' },
-      waitMs: { type: 'number', description: 'exec/logs 可选：收集输出的静默窗口毫秒数（默认 2500，上限 8000）' },
-      background: { type: 'boolean', description: '默认 true：转入 DSH 后台任务执行（立即返回任务 id，完成自动通知）；false：同步执行并直接返回结果文本' },
+      instanceId: { type: 'string', required: true, description: 'Instance ID (serverid) from simpfun_instances, 1-16 digits.' },
+      command: { type: 'string', description: `Required for exec. One nonblank command, up to ${COMMAND_MAX} characters without control characters.` },
+      waitMs: { type: 'number', description: 'Output quiet window for exec and logs in milliseconds (800-8000, default 800).' },
+      background: { type: 'boolean', description: 'Run as a DSH job by default. Set false to wait for text output. Falls back to synchronous execution if jobs are unavailable.' },
     },
     output: {
       schema: { type: 'string' },

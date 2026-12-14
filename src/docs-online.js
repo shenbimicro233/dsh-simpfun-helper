@@ -1,9 +1,6 @@
 /**
- * 在线文档源（简幻欢社区维基 llms.txt 索引 + 单页 Markdown），经 DSH web 缝抓取。
- * web 服务惰性读取（缺失报结构化错误，不影响其余工具）；基地址仅 HTTPS 且支持
- * 根/目录/索引文件三种形态（末段带扩展名视为索引文件本身，页面取其目录）；
- * 单页路径必须在索引白名单内；刷新失败降级返回缓存并标注 stale/staleReason。
- * 外部 Markdown 只做文本清洗，不执行、不解析链接、不内嵌系统提示词。
+ * 在线文档源：经 DSH web 缝抓取 llms.txt 索引与单页 Markdown，每次查询重新请求。
+ * 基地址仅 HTTPS；单页路径必须在当前索引白名单内；外部 Markdown 只做文本清洗。
  */
 
 import { readVolatile } from './config.js';
@@ -11,15 +8,9 @@ import { maskSecrets } from './api-client.js';
 
 /** 默认在线维基索引地址（完整 HTTPS URL，即索引文档本身）。 */
 export const DEFAULT_DOCS_ONLINE_INDEX_URL = 'https://legacy.simpdoc.top/llms.txt';
-/** 默认在线缓存有效期（毫秒）。 */
-export const DEFAULT_DOCS_ONLINE_TTL_MS = 24 * 60 * 60 * 1000;
 /** 搜索默认/上限。 */
 const SEARCH_LIMIT_DEFAULT = 5;
 const SEARCH_LIMIT_MAX = 10;
-/** 单页 LRU 缓存条数上限。 */
-const PAGE_CACHE_MAX_ENTRIES = 20;
-/** 单页 LRU 缓存字节总量上限。 */
-const PAGE_CACHE_MAX_BYTES = 2 * 1024 * 1024;
 
 /** 允许的索引相对路径：仅 docs/ 下的 Markdown，ASCII 受限字符集。 */
 const ONLINE_RELATIVE_PATH_RE = /^[A-Za-z0-9_\-./]+\.md$/;
@@ -35,49 +26,8 @@ export class DocsOnlineError extends Error {
   }
 }
 
-/** 模块级索引缓存：base → { result, fetchedAtMs }。 */
-const indexCache = new Map();
-/** 模块级页面 LRU 缓存：requestUrl → { result, fetchedAtMs, bytes }。 */
-const pageCache = new Map();
-/** 页面缓存当前字节数。 */
-let pageCacheBytes = 0;
-
-/** 清空在线文档缓存；可仅清指定 base（任意合法形态），省略时清空全部。 */
-export function clearOnlineCaches(base) {
-  if (base === undefined || base === null) {
-    indexCache.clear();
-    pageCache.clear();
-    pageCacheBytes = 0;
-    return;
-  }
-  let source = null;
-  try {
-    source = resolveOnlineSource(String(base));
-  } catch {
-    // 保留原始串用于前缀比较
-  }
-  if (source) {
-    indexCache.delete(source.indexUrl);
-    for (const key of [...pageCache.keys()]) {
-      if (key === source.pageBase || key.startsWith(source.pageBase + '/')) {
-        const entry = pageCache.get(key);
-        if (entry) pageCacheBytes -= entry.bytes || 0;
-        pageCache.delete(key);
-      }
-    }
-    if (pageCacheBytes < 0) pageCacheBytes = 0;
-    return;
-  }
-  const normalized = String(base);
-  for (const key of [...pageCache.keys()]) {
-    if (key === normalized || key.startsWith(normalized + '/')) {
-      const entry = pageCache.get(key);
-      if (entry) pageCacheBytes -= entry.bytes || 0;
-      pageCache.delete(key);
-    }
-  }
-  if (pageCacheBytes < 0) pageCacheBytes = 0;
-}
+/** Compatibility helper. Documents are fetched without a cache. */
+export function clearOnlineCaches() {}
 
 /** 读取当前毫秒时间；now 可注入测试值。 */
 function nowMs(now) {
@@ -91,14 +41,6 @@ export function readDocsToolValue(value, fallback) {
   const raw = typeof value === 'function' ? value() : value;
   const snapshot = readVolatile(raw);
   return snapshot === undefined || snapshot === null ? fallback : snapshot;
-}
-
-/** 收敛 TTL：非法或 <=0 视为禁用缓存。 */
-function readTtlMs(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return 0;
-  const v = Math.floor(n);
-  return v > 0 ? v : 0;
 }
 
 /** 校验在线维基索引地址：配置值即索引文档 URL，原样使用、不自动改写、不猜测形态；
@@ -276,42 +218,12 @@ export function normalizeIndexPath(value) {
   return raw;
 }
 
-/** 抓取并解析在线索引；TTL 内按索引 URL 命中缓存；刷新失败降级返回缓存并标注 stale/staleReason，仅无缓存时抛错。 */
+/** Fetch a fresh index for every query. */
 export async function fetchOnlineIndex(web, cfg, { now, signal } = {}) {
   const source = resolveOnlineSource(readDocsToolValue(cfg?.docsOnlineBase, DEFAULT_DOCS_ONLINE_INDEX_URL));
-  const ttl = readTtlMs(readDocsToolValue(cfg?.docsOnlineTtlMs, DEFAULT_DOCS_ONLINE_TTL_MS));
-  const at = nowMs(now);
-
-  if (ttl > 0) {
-    const cached = indexCache.get(source.indexUrl);
-    if (cached && (at - cached.fetchedAtMs) < ttl) {
-      return { ...cached.result, source: 'online' };
-    }
-  }
-
-  try {
-    const response = await webFetchText(web, source.indexUrl, { signal });
-    const entries = parseOnlineIndex(response.text);
-    const result = {
-      entries,
-      fetchedAt: new Date(at).toISOString(),
-      url: response.url,
-      base: source.pageBase,
-      truncated: response.truncated,
-    };
-    if (ttl > 0) {
-      indexCache.set(source.indexUrl, { result, fetchedAtMs: at });
-    }
-    return { ...result, source: 'online' };
-  } catch (err) {
-    const reason = shortOnlineFailureReason(err);
-    const cached = indexCache.get(source.indexUrl);
-    // 失败不删缓存：降级返回旧内容并如实标注，避免一次瞬时失败造成整轮不可用。
-    if (cached) {
-      return { ...cached.result, source: 'online', stale: true, staleReason: reason };
-    }
-    throw err;
-  }
+  const response = await webFetchText(web, source.indexUrl, { signal });
+  return { entries: parseOnlineIndex(response.text), fetchedAt: new Date(nowMs(now)).toISOString(),
+    url: response.url, base: source.pageBase, truncated: response.truncated, source: 'online' };
 }
 
 /** CJK 字符（兼容区 + 基本区 + 扩展 A），用于查询二元组分词。 */
@@ -481,73 +393,12 @@ function cleanOnlineDocText(text) {
   return maskSecrets(lines.join('\n').replace(/\n{3,}/g, '\n\n').trim());
 }
 
-/** 记录页面缓存（20 条 / 2MB，LRU）。 */
-function setPageCache(key, result, at, bytes) {
-  const existing = pageCache.get(key);
-  if (existing) {
-    pageCacheBytes -= existing.bytes || 0;
-    pageCache.delete(key);
-  }
-  if (bytes > PAGE_CACHE_MAX_BYTES) return;
-  pageCache.set(key, { result, fetchedAtMs: at, bytes });
-  pageCacheBytes += bytes;
-  while (pageCache.size > PAGE_CACHE_MAX_ENTRIES || pageCacheBytes > PAGE_CACHE_MAX_BYTES) {
-    const oldest = pageCache.keys().next();
-    if (oldest.done) break;
-    const removed = pageCache.get(oldest.value);
-    if (removed) pageCacheBytes -= removed.bytes || 0;
-    pageCache.delete(oldest.value);
-  }
-  if (pageCacheBytes < 0) pageCacheBytes = 0;
-}
-
-/** 读取一页在线维基 Markdown：先取索引再按白名单请求单页；刷新失败降级返回缓存并标注 stale/staleReason，仅无缓存时抛错。 */
+/** Validate against a fresh index before fetching the page. */
 export async function readOnlineDoc(web, cfg, docId, { now, signal } = {}) {
   const source = resolveOnlineSource(readDocsToolValue(cfg?.docsOnlineBase, DEFAULT_DOCS_ONLINE_INDEX_URL));
-  const ttl = readTtlMs(readDocsToolValue(cfg?.docsOnlineTtlMs, DEFAULT_DOCS_ONLINE_TTL_MS));
-  const at = nowMs(now);
   const index = await fetchOnlineIndex(web, cfg, { now, signal });
   const resolved = resolveOnlineDocPath(index.entries, docId);
-  const requestUrl = `${source.pageBase}/llms.mdx/${resolved.path}`;
-
-  if (ttl > 0) {
-    const cached = pageCache.get(requestUrl);
-    if (cached && (at - cached.fetchedAtMs) < ttl) {
-      pageCache.delete(requestUrl);
-      pageCache.set(requestUrl, cached); // LRU touch
-      return { ...cached.result, source: 'online' };
-    }
-  }
-
-  try {
-    const response = await webFetchText(web, requestUrl, { signal });
-    const cleaned = cleanOnlineDocText(response.text);
-    const result = {
-      title: resolved.title,
-      path: resolved.path,
-      section: resolved.section,
-      text: cleaned,
-      url: response.url,
-      fetchedAt: new Date(at).toISOString(),
-      truncated: response.truncated,
-    };
-    if (ttl > 0) {
-      setPageCache(requestUrl, result, at, Buffer.byteLength(cleaned, 'utf8'));
-    }
-    return { ...result, source: 'online' };
-  } catch (err) {
-    const cached = pageCache.get(requestUrl);
-    if (cached) {
-      // 失败不删缓存：降级返回旧页面并如实标注。
-      pageCache.delete(requestUrl);
-      pageCache.set(requestUrl, cached); // LRU touch
-      return {
-        ...cached.result,
-        source: 'online',
-        stale: true,
-        staleReason: shortOnlineFailureReason(err),
-      };
-    }
-    throw err;
-  }
+  const response = await webFetchText(web, source.pageBase + '/llms.mdx/' + resolved.path, { signal });
+  return { ...resolved, text: cleanOnlineDocText(response.text), url: response.url,
+    fetchedAt: new Date(nowMs(now)).toISOString(), truncated: response.truncated, source: 'online' };
 }

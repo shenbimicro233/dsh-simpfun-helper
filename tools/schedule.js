@@ -28,11 +28,9 @@ export async function registerScheduleTools(ctx, config, deps) {
   ctx.tools.register(defineTool({
     name: 'simpfun_schedule',
     description:
-      '查看实例计划任务（delaysend）列表（只读）：计划 id、命令（命令原文或 <POWER_ON>/<POWER_OFF>/<RESTART>）、'
-      + '计划时间（UTC）、是否重复与间隔秒数。创建计划用 simpfun_action 的 schedule_create，删除用 schedule_delete'
-      + '（均需确认）。instanceId 为实例 ID（serverid）字符串。',
+      'List instance schedules (read-only) with plan IDs, commands or power actions (<POWER_ON>, <POWER_OFF>, <RESTART>), UTC times and repeat intervals in seconds. Changes use simpfun_action schedule_create (UTC+8) or schedule_delete under its approval policy.',
     parameters: {
-      instanceId: { type: 'string', required: true, description: '实例 ID（simpfun_instances 列表中的 id）' },
+      instanceId: { type: 'string', required: true, description: 'Instance ID (serverid) from simpfun_instances.' },
     },
     output: {
       schema: { type: 'string' },

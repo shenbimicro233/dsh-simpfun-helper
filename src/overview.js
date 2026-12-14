@@ -1,0 +1,144 @@
+/** Read-only overview scheduling, isolated from tools and mutations. */
+import { normalizeResult } from './normalize.js';
+import { maskSecrets } from './api-client.js';
+
+export function retryDeadline(value, now, fallback = 2000) {
+  if (typeof value === 'string' && /^[0-9]+(?:[.][0-9]+)?$/.test(value.trim())) {
+    const delay = Number(value) * 1000;
+    if (Number.isFinite(delay) && delay > 0) return now + delay;
+  }
+  const date = typeof value === 'string' && value.trim() ? Date.parse(value) : NaN;
+  return Number.isFinite(date) && date > now ? date : now + fallback;
+}
+
+export function createOverviewService({ api, now = Date.now, timeoutMs = 15000 }) {
+  let generation = 0;
+  let identity;
+  let cooldownUntil = 0;
+  let recovering = false;
+  let recoveryProbe = false;
+  let active = 0;
+  const pending = new Map();
+  const queue = [];
+  const aborted = () => ({ ok: false, reason: 'cancelled' });
+  const cooling = () => ({ ok: false, reason: 'cooldown', cooldownUntil });
+  function pump() {
+    while (queue.length && active < (recovering ? 1 : 2)) {
+      const job = queue.shift();
+      active++;
+      job().finally(() => { active--; pump(); });
+    }
+  }
+  function setIdentity(next) {
+    if (identity === next) return false;
+    identity = next;
+    generation++;
+    cooldownUntil = 0;
+    recovering = false;
+    recoveryProbe = false;
+    for (const entry of pending.values()) entry.controller.abort();
+    pending.clear();
+    return true;
+  }
+  function query(key, path, project, signal) {
+    if (signal?.aborted) return Promise.resolve(aborted());
+    if (now() < cooldownUntil) return Promise.resolve(cooling());
+    let entry = pending.get(key);
+    if (!entry) {
+      const controller = new AbortController();
+      const epoch = generation;
+      const deadline = now() + timeoutMs;
+      entry = { controller, subscribers: 0 };
+      entry.promise = new Promise(resolve => {
+        queue.push(async () => {
+          let ownsProbe = false;
+          const timer = setTimeout(() => controller.abort(), Math.max(0, deadline - now()));
+          try {
+            if (controller.signal.aborted || epoch !== generation) return resolve(aborted());
+            if (now() < cooldownUntil) return resolve(cooling());
+            for (let attempt = 0; attempt < 2; attempt++) {
+              if (controller.signal.aborted || epoch !== generation || now() >= deadline) return resolve(aborted());
+              while (recovering && recoveryProbe && !controller.signal.aborted && epoch === generation && now() < deadline) {
+                await new Promise(done => setTimeout(done, 5));
+              }
+              if (controller.signal.aborted || epoch !== generation || now() >= deadline) return resolve(aborted());
+              if (now() < cooldownUntil) return resolve(cooling());
+              if (recovering) { recoveryProbe = true; ownsProbe = true; }
+              const raw = await Promise.race([
+                api.get(path, { signal: controller.signal }),
+                new Promise(resolveAbort => {
+                  if (controller.signal.aborted) resolveAbort({ aborted: true });
+                  else controller.signal.addEventListener('abort', () => resolveAbort({ aborted: true }), { once: true });
+                }),
+              ]);
+              if (ownsProbe) { recoveryProbe = false; ownsProbe = false; }
+              if (controller.signal.aborted || epoch !== generation) return resolve(aborted());
+              if (raw.status !== 429) {
+                const result = normalizeResult(raw);
+                if (result.ok) recovering = false;
+                return resolve(result.ok
+                  ? { ok: true, ...project(result.data), fetchedAt: new Date(now()).toISOString() }
+                  : { ok: false, reason: 'api', status: result.status ?? null, msg: maskSecrets(result.msg || '').slice(0, 200) });
+              }
+              cooldownUntil = Math.max(cooldownUntil, retryDeadline(raw.retryAfter, now(), attempt ? 10000 : 2000));
+              recovering = true;
+              if (attempt || cooldownUntil - now() > 5000 || cooldownUntil >= deadline) return resolve(cooling());
+              while (now() < cooldownUntil && !controller.signal.aborted && epoch === generation) {
+                await new Promise(done => {
+                  const wake = () => { clearTimeout(wait); controller.signal.removeEventListener('abort', wake); done(); };
+                  const wait = setTimeout(wake, Math.min(cooldownUntil - now(), Math.max(0, deadline - now())));
+                  controller.signal.addEventListener('abort', wake, { once: true });
+                });
+                if (now() >= deadline) return resolve(aborted());
+              }
+            }
+          } catch {
+            resolve(controller.signal.aborted ? aborted() : { ok: false, reason: 'network', msg: '请求失败，请稍后重试。' });
+          } finally {
+            if (ownsProbe && epoch === generation) recoveryProbe = false;
+            clearTimeout(timer);
+            if (pending.get(key) === entry) pending.delete(key);
+          }
+        });
+      });
+      pending.set(key, entry);
+      pump();
+    }
+    entry.subscribers++;
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', cancel);
+        if (--entry.subscribers === 0) entry.controller.abort();
+        resolve(value);
+      };
+      const cancel = () => finish(aborted());
+      signal?.addEventListener('abort', cancel, { once: true });
+      entry.promise.then(finish);
+    });
+  }
+  return { query, setIdentity, dispose() { setIdentity(Symbol()); } };
+}
+
+const scalar = value => typeof value === 'string' ? maskSecrets(value).slice(0, 300)
+  : typeof value === 'number' && Number.isFinite(value) || typeof value === 'boolean' ? value : null;
+export function pickFields(raw, fields) {
+  return Object.fromEntries(fields.map(key => [key, scalar(raw?.[key])]));
+}
+/** 账号总览投影：基础身份字段 + 受限公告（仅 show === true 时输出标题与正文）。 */
+export function projectAccount(data) {
+  const account = pickFields(data?.info, ['id', 'username', 'point', 'diamond', 'verified', 'is_pro']);
+  const announcement = data?.info?.announcement;
+  if (announcement && announcement.show === true) {
+    account.announcement = { title: scalar(announcement.title), text: scalar(announcement.text) };
+  }
+  return { account };
+}
+export function projectInstances(data) {
+  const raw = Array.isArray(data?.list) ? data.list : Array.isArray(data?.data?.list) ? data.data.list : [];
+  return { instances: raw.filter(item => /^[0-9]{1,16}$/.test(String(item?.id ?? ''))).map(item => ({
+    ...pickFields(item, ['name', 'state', 'status', 'cpu', 'ram', 'disk', 'endtime', 'ip', 'port']), id: String(item.id),
+  })) };
+}

@@ -37,16 +37,15 @@ export async function registerTasksTools(ctx, config, deps) {
   ctx.tools.register(defineTool({
     name: 'simpfun_tasks',
     description:
-      '查看任务队列（只读）：operation=list 为实例任务列表（任务编号、状态：-2 正在执行/-1 等待执行/0 已完成/1 出错、'
-      + '实例队列计数）；operation=queue 为平台总体队列计数（契约不区分实例）。取消任务请用 simpfun_action 的 cancel_task。',
+      'Read SimpFun queue counts and instance task IDs with status codes (-2 running, -1 waiting, 0 complete, 1 failed). Use simpfun_action cancel_task to cancel a task.',
     parameters: {
       operation: {
         type: 'string',
         required: true,
         enum: ['list', 'queue'],
-        description: 'list=实例任务列表；queue=平台总体队列',
+        description: 'list returns instance tasks and counts. queue returns platform-wide counts only.',
       },
-      instanceId: { type: 'string', description: 'list 必填：实例 ID（serverid，字符串形式）；queue 可不填' },
+      instanceId: { type: 'string', description: 'Instance ID (serverid) required for list. Omit for queue.' },
     },
     output: {
       schema: { type: 'string' },

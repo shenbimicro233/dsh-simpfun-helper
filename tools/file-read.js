@@ -13,25 +13,25 @@ export function registerFileReadTool(ctx, config, deps) {
   ctx.tools.register(defineTool({
     name: 'simpfun_file_read',
     description:
-      '读取实例上的文本文件内容（带行号按行窗口显示：默认前 200 行、窗口字符上限 32KB，可用 offset/limit 翻页）。疑似二进制的文件会被拒绝渲染并提示改用 simpfun_sftp 的 download 取回本地。只读操作。',
+      'Read a numbered window of an instance text file (up to 32,768 characters). Page with offset and limit. Suspected binary files are skipped. Use simpfun_sftp download to retrieve them.',
     parameters: {
       instanceId: {
         type: 'string',
         required: true,
-        description: '实例 ID（simpfun_instances 列表中的 id）',
+        description: 'Instance ID (serverid) from simpfun_instances.',
       },
       path: {
         type: 'string',
         required: true,
-        description: '文件路径（以 / 开头的绝对路径，可在 simpfun_file_list 结果中查到）',
+        description: 'Absolute file path starting with / from simpfun_file_list.',
       },
       offset: {
         type: 'integer',
-        description: '起始行号（1 起，默认 1）',
+        description: 'First line to read (1-based, default 1).',
       },
       limit: {
         type: 'integer',
-        description: '本次读取的行数上限（1–200，默认 200）',
+        description: `Line limit (1-${WINDOW_DEFAULT_LIMIT}, default ${WINDOW_DEFAULT_LIMIT}).`,
       },
     },
     output: {

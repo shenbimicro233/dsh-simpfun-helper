@@ -13,12 +13,12 @@ export function registerPropertiesTool(ctx, config, deps) {
   ctx.tools.register(defineTool({
     name: 'simpfun_properties',
     description:
-      '查看实例的可视化配置原文（properties 接口返回，带行号行窗口显示，不解析不修改）。只读操作；修改配置请使用相应的写工具。',
+      'Read a numbered window of the raw instance settings from the properties API. This tool does not parse or modify the configuration.',
     parameters: {
       instanceId: {
         type: 'string',
         required: true,
-        description: '实例 ID（simpfun_instances 列表中的 id）',
+        description: 'Instance ID (serverid) from simpfun_instances.',
       },
     },
     output: {

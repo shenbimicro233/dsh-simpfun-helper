@@ -207,17 +207,18 @@ export async function runSimpfunAction(ctx, config, deps, args, exec = {}) {
   return renderFailure(operation, instanceId, result, persistNote, permissionNote);
 }
 
-/** simpfun_action 工具描述（模型可见，中文）。 */
-const TOOL_DESCRIPTION = '对简幻欢实例执行变更类操作（先校验实例和参数，并检查登录状态；普通 Full access 会话按 DSH 权限直接执行，其余会话按有效审批策略和 autoApprovedOperations 处理，never 策略不会弹出插件确认框）。operation 与 params：'
-  + 'power→{action:start|stop|restart|kill}；'
-  + 'traffic_mode→{action:set_reset_cd|auto_reset|manual_reset|disable_more_traffic|enable_more_traffic, cd?:整数分钟（set_reset_cd 必填；注意单位是分钟——simpfun_instance 显示的 traffic.cd 是秒，勿混用）}；'
-  + 'set_main_port→{portId:端口内部 ID 整数，可先用 simpfun_instance 查看 allocations 列表}；'
-  + 'rename_instance→{name:1-64 字符}；backup_create→{tag:1-64 字符}；'
-  + 'schedule_create→{command:命令原文或 <POWER_ON>/<POWER_OFF>/<RESTART>, time:北京时间 YYYY-MM-DD HH:mm, interval?:重复间隔秒数}；'
-  + 'schedule_delete→{planId:计划 id 整数，可先用 simpfun_schedule 查看}；'
-  + 'cancel_task→{taskId:任务编号整数，可先用 simpfun_tasks 查看}；'
-  + 'reset_sftp_password→{}（无需参数；重置后插件的 SFTP 工具自动使用新密码，新密码不回显）。'
-  + 'instanceId 为实例 ID（serverid）字符串。返回服务端 msg 原文与执行审计行；变更请求不自动重试。';
+/** simpfun_action 工具描述。 */
+const TOOL_DESCRIPTION = [
+  'Change a SimpFun instance after validating the ID, parameters and login. Ordinary Full access runs directly. Other sessions follow DSH approval policy and autoApprovedOperations. The never policy cannot prompt.',
+  'Returns the redacted server message and an audit line for requests sent. No automatic retries.',
+  'power {action: start|stop|restart|kill} (kill forces shutdown).',
+  'traffic_mode {action: set_reset_cd|auto_reset|manual_reset|disable_more_traffic|enable_more_traffic, cd?: integer minutes}. set_reset_cd requires cd. simpfun_instance reports traffic.cd in seconds.',
+  'set_main_port {portId: integer allocation ID from simpfun_instance}.',
+  'rename_instance {name} and backup_create {tag} require 1-64 nonblank characters.',
+  'schedule_create {command: up to 200 characters or <POWER_ON>/<POWER_OFF>/<RESTART>, time: YYYY-MM-DD HH:mm Beijing time (UTC+8), interval?: nonnegative repeat interval in seconds}. Omit interval to run once.',
+  'schedule_delete {planId: integer from simpfun_schedule}. cancel_task {taskId: integer from simpfun_tasks}.',
+  'reset_sftp_password {} takes no parameters. The SFTP tool uses the new password automatically without displaying it.',
+].join('\n');
 
 /** 注册 simpfun_action 工具。 */
 export async function registerActionTools(ctx, config, deps) {
@@ -230,10 +231,10 @@ export async function registerActionTools(ctx, config, deps) {
         type: 'string',
         required: true,
         enum: [...ACTION_OPERATION_IDS],
-        description: '变更操作类型：power（开机/关机/重启/强制结束）、traffic_mode（流量模式切换）、set_main_port（设置主端口）、rename_instance（实例改名）、backup_create（创建备份）、schedule_create（创建计划任务）、schedule_delete（删除计划任务）、cancel_task（取消任务）、reset_sftp_password（重置 SFTP 密码）',
+        description: 'Instance change to perform. See the tool description for each parameter set.',
       },
-      instanceId: { type: 'string', required: true, description: '目标实例 ID（serverid，1–16 位数字字符串）' },
-      params: { type: 'object', additionalProperties: true, description: '按操作而定的参数对象，见工具描述；非法参数会得到中文校验错误' },
+      instanceId: { type: 'string', required: true, description: 'Instance ID (serverid) from simpfun_instances, 1-16 digits.' },
+      params: { type: 'object', additionalProperties: true, description: 'Operation-specific fields. Validation errors are in Chinese.' },
     },
     output: {
       schema: { type: 'string' },

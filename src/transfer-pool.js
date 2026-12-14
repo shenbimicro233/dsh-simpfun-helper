@@ -40,6 +40,12 @@ export function createTransferPool(max) {
   }
 
   return {
+    /** 只占用当前空闲名额，不插队。 */
+    tryAcquire() {
+      if (waiters.length || current >= limit) return false;
+      current += 1;
+      return true;
+    },
     /** 申请一个槽位：无空闲时按 FIFO 排队；signal 中止时移出队列并以 aborted 错误拒绝。 */
     acquire(signal) {
       if (signal && signal.aborted) return Promise.reject(poolAbortError());
@@ -91,4 +97,45 @@ export function createTransferPool(max) {
       return waiters.length;
     },
   };
+}
+
+const instances = new Map();
+
+/** 同实例按申请顺序放行，连续的共享操作可同时持锁。 */
+export function acquireInstanceLock(id, exclusive, signal) {
+  if (signal?.aborted) return Promise.reject(poolAbortError());
+  const state = instances.get(id) ?? { readers: 0, writer: false, queue: [] };
+  instances.set(id, state);
+  function pump() {
+    while (!state.writer && state.queue.length) {
+      const next = state.queue[0];
+      if (next.exclusive && state.readers) return;
+      state.queue.shift();
+      next.grant();
+    }
+    if (!state.writer && !state.readers && !state.queue.length) instances.delete(id);
+  }
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      state.queue.splice(state.queue.indexOf(entry), 1);
+      reject(poolAbortError());
+      pump();
+    };
+    const entry = {
+      exclusive,
+      grant() {
+        signal?.removeEventListener('abort', cancel);
+        if (exclusive) state.writer = true;
+        else state.readers++;
+        resolve(() => {
+          if (exclusive) state.writer = false;
+          else state.readers--;
+          pump();
+        });
+      },
+    };
+    state.queue.push(entry);
+    signal?.addEventListener('abort', cancel, { once: true });
+    pump();
+  });
 }

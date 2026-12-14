@@ -1,14 +1,13 @@
 /**
  * simpfun_docs_read 工具定义（在线-only 文档源）。
  * 按在线索引白名单读取单页（docs/...md 路径、/llms.mdx/ 前缀
- * 或索引标题）；网络层经 DSH web 能力缝，刷新失败时降级返回缓存并标注原因。
+ * 或索引标题）；网络层经 DSH web 能力缝，在线失败时直接报错。
  */
 
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { windowLines, WINDOW_MAX_CHARS } from '../src/read-format.js';
 import {
   DEFAULT_DOCS_ONLINE_INDEX_URL,
-  DEFAULT_DOCS_ONLINE_TTL_MS,
   readDocsToolValue,
   readOnlineDoc,
 } from '../src/docs-online.js';
@@ -32,7 +31,7 @@ function clampReadOffset(value) {
   return n < 1 ? 1 : Math.floor(n);
 }
 
-/** 渲染在线单页：来源 URL / 抓取时间 / 署名 + 行号窗口 + 权威提示。降级时头部标注。 */
+/** 渲染在线单页：来源 URL / 抓取时间 / 署名 + 行号窗口 + 权威提示。 */
 function renderOnlineRead(page, args) {
   const offset = clampReadOffset(args?.offset);
   const limit = clampReadLimit(args?.limit, READ_LIMIT_MAX);
@@ -40,12 +39,8 @@ function renderOnlineRead(page, args) {
   const lines = [
     '来源：简幻欢社区维基（CC BY-NC-SA 4.0）',
     `页面：${page.url}`,
+    '抓取时间：' + page.fetchedAt,
   ];
-  if (page.stale) {
-    lines.push(`缓存内容（抓取时间：${page.fetchedAt}）；本次在线刷新失败（原因：${page.staleReason}）。`);
-  } else {
-    lines.push(`抓取时间：${page.fetchedAt}`);
-  }
   if (page.truncated) lines.push('注意：页面内容被截断，如需完整内容可稍后重试或分段读取。');
   lines.push('');
   lines.push(body || '（该页面清洗后没有可显示的文本。）');
@@ -59,25 +54,24 @@ export function docsReadTool(deps) {
   const resolveWeb = () => readDocsToolValue(deps?.readWeb, undefined);
   const readConfig = () => ({
     docsOnlineBase: readDocsToolValue(deps?.docsOnlineBase, DEFAULT_DOCS_ONLINE_INDEX_URL),
-    docsOnlineTtlMs: readDocsToolValue(deps?.docsOnlineTtlMs, DEFAULT_DOCS_ONLINE_TTL_MS),
   });
 
   return defineTool({
     name: 'simpfun_docs_read',
-    description: '分窗口读取简幻欢文档原文（在线简幻欢社区维基：索引白名单中的单页路径、/llms.mdx/ 前缀、完整页面 URL 或索引标题）。输出附页面 URL、抓取时间与署名；刷新失败时降级返回最近缓存并标注原因。',
+    description: 'Read a window of an indexed SimpFun community wiki page with its URL, fetch time and attribution. Fetches fresh content on every call and reports failures.',
     parameters: {
       slug: {
         type: 'string',
         required: true,
-        description: 'simpfun_docs_search 返回的 docs/...md 路径、/llms.mdx/...、完整页面 URL（搜索结果"页面："行可直接复制）或索引标题。',
+        description: 'Indexed docs/...md path, /llms.mdx/... path, full page URL or title from simpfun_docs_search.',
       },
       offset: {
         type: 'number',
-        description: '起始行号（从 1 起），默认 1。',
+        description: 'First line to read (1-based, default 1).',
       },
       limit: {
         type: 'number',
-        description: `本次读取行数，默认 ${READ_LIMIT_DEFAULT}，上限 ${READ_LIMIT_MAX}。`,
+        description: `Line limit (default ${READ_LIMIT_DEFAULT}, maximum ${READ_LIMIT_MAX}).`,
       },
     },
     output: {

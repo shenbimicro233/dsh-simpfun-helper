@@ -13,7 +13,7 @@ export function registerAccountTool(ctx, config, deps) {
   ctx.tools.register(defineTool({
     name: 'simpfun_account',
     description:
-      '查看简幻欢账号信息（UID、用户名、积分、钻石、验证与 Pro 状态、QQ 绑定、平台公告）。只读操作，不修改任何数据。',
+      'Read SimpFun account details including UID, username, points, diamonds, verification and Pro status, linked QQ account and platform announcements.',
     parameters: {},
     output: {
       schema: { type: 'string' },

@@ -13,12 +13,12 @@ export function registerOnecmdMenuTool(ctx, config, deps) {
   ctx.tools.register(defineTool({
     name: 'simpfun_onecmd_menu',
     description:
-      '查看实例可用的一键命令菜单（按菜单树渲染：分组名称、每条命令的名称、参数概要与完整命令及说明）。只读操作，仅用于查阅选择；执行命令请使用相应的执行类工具。',
+      'Browse the read-only instance command menu by group, with command names, parameters, full commands and descriptions. Use simpfun_terminal exec to send a console command.',
     parameters: {
       instanceId: {
         type: 'string',
         required: true,
-        description: '实例 ID（simpfun_instances 列表中的 id）',
+        description: 'Instance ID (serverid) from simpfun_instances.',
       },
     },
     output: {

@@ -192,6 +192,8 @@ export function createApiClient({ baseUrl = 'https://api.simpfun.cn', timeoutMs 
       result = failure('http', status, bodyCode, bodyMsg || 'HTTP ' + status + ' 请求失败');
     }
 
+    if (status === 429) result.retryAfter = res.headers?.get?.('retry-after') ?? null;
+
     if (!result.ok && (result.kind === 'auth-invalid' || result.kind === 'auth-blocked') && typeof onAuthFailure === 'function') {
       try {
         Promise.resolve(onAuthFailure(result)).catch(() => {});

@@ -20,16 +20,16 @@ export function registerFileListTool(ctx, config, deps) {
   ctx.tools.register(defineTool({
     name: 'simpfun_file_list',
     description:
-      '列出实例上指定目录中的文件与子目录（名称、类型、大小、修改时间），条数上限 100。只读操作；path 默认根目录 /，可用 simpfun_file_read 进一步读取其中的文本文件。',
+      'List up to 100 files and subdirectories on an instance with names, types, sizes and modification times. Read-only. Use simpfun_file_read for text files.',
     parameters: {
       instanceId: {
         type: 'string',
         required: true,
-        description: '实例 ID（simpfun_instances 列表中的 id）',
+        description: 'Instance ID (serverid) from simpfun_instances.',
       },
       path: {
         type: 'string',
-        description: '目录路径（以 / 开头；默认 / 根目录）',
+        description: 'Directory path starting with / (default /).',
       },
     },
     output: {

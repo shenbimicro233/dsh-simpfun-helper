@@ -1,7 +1,7 @@
 /**
- * 设置页 tab 的 Host 侧 JSON 端点（connection.fetch 精确路由；设置页 client.js 以
+ * 桌面主页与配置卡的 Host 侧 JSON 端点（connection.fetch 精确路由；client.js 以
  * 同源相对路径 /api/simpfun.* 调用，浏览器会话自动携带认证）。
- * 六条端点：status/login/logout/authstate/auth/instances，全部 buffered JSON；
+ * 基础六条端点：status/login/logout/authstate/auth/instances；总览另注册 account/instances 两条只读端点。
  * 异常兜底为固定 500 文案，不落请求体与错误细节，永不含 token/凭据。
  */
 
@@ -9,6 +9,7 @@ import { authState } from './auth-state.js';
 import { API_TOKEN_KEY, deleteApiToken, deleteSftpRecords } from './credentials.js';
 import { normalizeResult } from './normalize.js';
 import { maskSecrets } from './api-client.js';
+import { createOverviewService, projectAccount, projectInstances } from './overview.js';
 
 /** 端点路径（/api 前缀带前导斜杠）。 */
 const ENDPOINT_STATUS = '/api/simpfun.status';
@@ -36,6 +37,11 @@ const INTERNAL_ERROR_PAYLOAD = { ok: false, error: '服务内部错误' };
 /** 注册 UI 端点（传入与 simpfun_login 工具共享的登录桥）；connection.fetch 注册自带生命周期，无需再包 ctx.effect。 */
 export function registerUiRoutes(ctx, config, deps, bridge) {
   /** 是否有一次 UI 发起的登录进行中（begin 启动到落定之间）。 */
+  const overview = createOverviewService({ api: deps.api });
+  ctx.effect?.(() => () => overview.dispose());
+  ctx.on?.('credentials/record-updated', key => {
+    if (key === API_TOKEN_KEY || key?.key === API_TOKEN_KEY) overview.setIdentity(Symbol());
+  });
   let attemptInFlight = false;
   /** 当前 attempt 的启动时刻（双击防抖与残留判定用）。 */
   let attemptStartedAt = 0;
@@ -177,7 +183,7 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
     return JSON.parse(raw);
   }
 
-  /** 实例列表进程内缓存（随本次 Host 激活存续；设置页反复渲染不重复打接口）。 */
+  /** 实例列表进程内缓存（随本次 Host 激活存续；配置卡反复挂载不重复打接口）。 */
   let instancesCache = { at: 0, payload: null };
 
   /** GET instances：登录态守卫 + /api/ins/list 最小投影（id/name/state；无凭据、无原始报文）。 */
@@ -217,8 +223,44 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
     return payload;
   }
 
-  /** 六条端点注册（每条独立兜底 500）。 */
+  /** 基础与总览端点注册（每条独立兜底 500）。 */
   const disposers = [
+    ...['account', 'instances'].map(kind => ctx.connection.fetch.register({
+      path: '/api/simpfun.overview.' + kind, methods: ['GET'], requestBody: 'buffered',
+      async fetch(request) {
+        try {
+          const state = await authState(ctx);
+          const identity = state.uid + '/' + state.username;
+          const identityChanged = overview.setIdentity(identity);
+          if (state.state === 'absent' || state.state === 'invalid' || state.state === 'blocked') {
+            return jsonResponse({ ok: false, reason: 'auth', identity, identityChanged });
+          }
+          if (kind === 'account') {
+            const result = await overview.query(kind, '/api/auth/info',
+              projectAccount, request?.signal);
+            return jsonResponse({ ...result, identity, identityChanged });
+          }
+          const result = await overview.query(kind, '/api/ins/list', projectInstances, request?.signal);
+          if (!result.ok) return jsonResponse({ ...result, identity, identityChanged });
+          const instances = await Promise.all(result.instances.map(async item => {
+            const detail = await overview.query(
+              'detail:' + item.id,
+              '/api/ins/' + encodeURIComponent(item.id) + '/detail',
+              data => ({ status: data?.data?.status ?? null, state: data?.data?.state ?? null }),
+              request?.signal,
+            );
+            return {
+              ...item,
+              status: detail.ok ? detail.status ?? null : null,
+              state: detail.ok && detail.state != null ? detail.state : item.state,
+            };
+          }));
+          return jsonResponse({ ...result, instances, identity, identityChanged });
+        } catch {
+          return jsonResponse(INTERNAL_ERROR_PAYLOAD, 500);
+        }
+      },
+    })),
     ctx.connection.fetch.register({
       path: ENDPOINT_INSTANCES,
       methods: ['GET'],
