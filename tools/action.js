@@ -91,7 +91,7 @@ function renderFailure(operation, instanceId, result, persistNote, permissionNot
   const head = `操作未成功：${result.msg || '服务端未给出说明'}`;
   const lines = [head];
   if (result.kind === 'auth-invalid') {
-    lines.push('简幻欢凭据已失效，请重新执行 simpfun_login。');
+    lines.push('简幻欢凭据已失效，操作未完成；请提示用户在「简幻欢」侧栏重新登录后重试。');
   } else if (result.kind === 'auth-blocked') {
     lines.push('当前网络/运营商被简幻欢访问策略限制：请更换网络环境或按平台提示完成认证后重试。');
   } else if (result.kind === 'http' && result.status === 403 && typeof result.msg === 'string' && result.msg.includes('任务队列')) {

@@ -5,8 +5,10 @@
 
 import { readApiTokenRecord } from './credentials.js';
 
-/** 凭据失效的结构化错误码（工具结果中出现，引导重新登录） */
+/** 凭据失效的结构化错误码（工具结果中出现） */
 export const SIMPFUN_TOKEN_INVALID = 'SIMPFUN_TOKEN_INVALID';
+
+const LOGIN_RECOVERY_GUIDANCE = '无法执行该操作';
 
 /** 读取当前登录态：无凭据记录为 'absent'，其余取记录 payload.status（缺省 'unknown'）。 */
 export async function authState(ctx) {
@@ -45,15 +47,15 @@ export function authGuidance(state) {
     case 'valid':
       return null;
     case 'absent':
-      return '尚未登录简幻欢账号：请先调用 simpfun_login，在弹出的本地登录页输入账号密码完成登录。';
+      return `尚未登录简幻欢账号，本次操作未执行。${LOGIN_RECOVERY_GUIDANCE}`;
     case 'invalid':
       if (state.statusDetail === 'unavailable') {
-        return '无法读取简幻欢凭据状态；操作未执行，请稍后重试或重新执行 simpfun_login。';
+        return `无法读取简幻欢凭据状态，本次操作未执行。${LOGIN_RECOVERY_GUIDANCE}`;
       }
-      return `${SIMPFUN_TOKEN_INVALID}：简幻欢凭据已失效${state.username ? `（账号 ${state.username}）` : ''}，请重新执行 simpfun_login。`;
+      return `${SIMPFUN_TOKEN_INVALID}：简幻欢凭据已失效${state.username ? `（账号 ${state.username}）` : ''}，本次操作未执行。${LOGIN_RECOVERY_GUIDANCE}`;
     case 'blocked':
       return '当前网络/运营商被简幻欢访问策略限制（白名单）：请更换网络环境，或按平台提示在微信小程序完成认证后重试。';
     default:
-      return '凭据状态未知（可能已过期）：将尝试本次调用，若返回未登录请重新执行 simpfun_login。';
+      return '凭据状态未知（可能已过期）：将尝试本次调用；若返回未登录，请提示用户在「简幻欢」侧栏重新登录后重试。';
   }
 }

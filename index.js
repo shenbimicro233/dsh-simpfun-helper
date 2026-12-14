@@ -12,6 +12,7 @@ import { DEFAULT_DOCS_ONLINE_INDEX_URL } from './src/docs-online.js';
 import { createApiClient } from './src/api-client.js';
 import { readApiTokenRecord } from './src/credentials.js';
 import { createLoginWebBridge } from './src/login-web.js';
+import { installProcessErrorGuard } from './src/process-guard.js';
 import { registerUiRoutes } from './src/ui-routes.js';
 import { registerValidator } from './src/validator.js';
 import { registerLogin } from './src/login-flow.js';
@@ -52,7 +53,10 @@ export function apply(ctx, config) {
   // 凭据自动校验器（四触发点+定时；dispose 由模块内 ctx.effect 兜底清理）。
   registerValidator(ctx, config, deps);
 
-  // 授权流 + 登录页桥（单实例：预设内 simpfun_login 工具与设置页 UI 路由共享，避免重复注册 /simpfun/auth）。
+  // SFTP/SSH 断连类逃逸错误记录后继续运行；其它错误仍按失败终止。dispose 由 ctx.effect 兜底清理。
+  ctx.effect?.(() => installProcessErrorGuard());
+
+  // 授权流 + 登录页桥（单实例：侧栏账号卡的登录/登出与登录页共用同一 flow，避免重复注册 /simpfun/auth）。
   registerLogin(ctx, config, deps);
   const loginBridge = createLoginWebBridge(ctx);
 

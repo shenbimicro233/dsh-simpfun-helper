@@ -34,7 +34,7 @@ function jsonResponse(obj, status = 200) {
 /** 处理器兜底文案（固定，不含请求体与错误细节）。 */
 const INTERNAL_ERROR_PAYLOAD = { ok: false, error: '服务内部错误' };
 
-/** 注册 UI 端点（传入与 simpfun_login 工具共享的登录桥）；connection.fetch 注册自带生命周期，无需再包 ctx.effect。 */
+/** 注册手动登录 UI 端点（传入账号卡共享的登录桥）；connection.fetch 注册自带生命周期，无需再包 ctx.effect。 */
 export function registerUiRoutes(ctx, config, deps, bridge) {
   /** 是否有一次 UI 发起的登录进行中（begin 启动到落定之间）。 */
   const overview = createOverviewService({ api: deps.api });

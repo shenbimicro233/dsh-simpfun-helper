@@ -7,8 +7,6 @@
  */
 import { readVolatile } from './src/config.js';
 import { createTransferPool } from './src/transfer-pool.js';
-import { registerLoginTools } from './tools/login.js';
-import { registerLogoutTools } from './tools/logout.js';
 import { registerStatusTools } from './tools/status.js';
 import { registerActionTools } from './tools/action.js';
 import { registerAccountTool } from './tools/account.js';
@@ -26,7 +24,7 @@ import { registerTasksTools } from './tools/tasks.js';
 import { registerScheduleTools } from './tools/schedule.js';
 
 /**
- * 注入的服务：simpfunCore 由内核发布，其余为工具执行所需（登录流/设置/凭据）；approval
+ * 注入的服务：simpfunCore 由内核发布，其余为工具执行所需（设置/凭据）；approval
  * 由权限 resolver 经 ctx.get() 按调用探测，缺失时受限处理；web 缝保持使用点探测不进 inject——任一成员缺失会让整行不激活。
  */
 export const inject = [
@@ -35,21 +33,17 @@ export const inject = [
   'userQuestions',
   'configEditor',
   'credentials',
-  'authorization',
-  'webServer',
 ];
 
-/** 激活预设入口：在预设作用域内注册全部 17 个 simpfun_* 工具（config/deps 来自 simpfunCore 服务桥）。 */
+/** 激活预设入口：在预设作用域内注册全部 15 个 simpfun_* 工具（config/deps 来自 simpfunCore 服务桥）。 */
 export async function apply(ctx) {
   const core = ctx.simpfunCore;
   if (!core || !core.config || !core.deps) {
     throw new Error('[simpfun-agent/preset-tools] simpfunCore 服务桥缺失（内核未激活或被改动）');
   }
-  const { config, deps, loginBridge } = core;
+  const { config, deps } = core;
 
-  // 登录/登出/状态（simpfun_login 复用内核登录页桥，与设置页共享同一 /simpfun/auth 路由）。
-  registerLoginTools(ctx, config, deps, loginBridge);
-  registerLogoutTools(ctx, config, deps);
+  // 登录/登出只在侧栏账号卡手动操作；这里仅注册状态查询工具。
   registerStatusTools(ctx, config, deps);
 
   // 变更操作注册表 + simpfun_action 审批门（async 注册：动态引入 dsh-tools）。

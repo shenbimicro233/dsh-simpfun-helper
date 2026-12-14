@@ -508,7 +508,7 @@ export function renderSftpCredentialFailure(credential) {
   if (isQueue) {
     lines.push('实例任务队列占用中：请稍后重试。');
   } else if (credential.kind === 'auth-invalid') {
-    lines.push('简幻欢凭据已失效，请重新执行 simpfun_login。');
+    lines.push('简幻欢凭据已失效，操作未完成；请提示用户在「简幻欢」侧栏重新登录后重试。');
   } else if (credential.kind === 'auth-blocked') {
     lines.push('当前网络/运营商被简幻欢访问策略限制：请更换网络环境或按平台提示完成认证后重试。');
   } else if (credential.kind === 'network' || credential.kind === 'timeout') {
