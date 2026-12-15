@@ -211,7 +211,7 @@ export async function runSimpfunAction(ctx, config, deps, args, exec = {}) {
 const TOOL_DESCRIPTION = [
   'Change a SimpFun instance after validating the ID, parameters and login. Ordinary Full access runs directly. Other sessions follow DSH approval policy and autoApprovedOperations. The never policy cannot prompt.',
   'Returns the redacted server message and an audit line for requests sent. No automatic retries.',
-  'power {action: start|stop|restart|kill} (kill forces shutdown).',
+  'power {action: start|stop|restart|kill} (kill forces shutdown). Interpret power results with the requested action, simpfun_instance status and terminal logs; server messages may not match the requested action.',
   'traffic_mode {action: set_reset_cd|auto_reset|manual_reset|disable_more_traffic|enable_more_traffic, cd?: integer minutes}. set_reset_cd requires cd. simpfun_instance reports traffic.cd in seconds.',
   'set_main_port {portId: integer allocation ID from simpfun_instance}.',
   'rename_instance {name} and backup_create {tag} require 1-64 nonblank characters.',

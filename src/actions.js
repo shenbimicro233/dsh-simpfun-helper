@@ -68,6 +68,10 @@ export const ACTION_REGISTRY = {
     request(deps, instanceId, params, signal) {
       return deps.api.get(`/api/ins/${instanceId}/power`, withSignal({ query: { action: params.action } }, signal));
     },
+    afterSuccess(_ctx, _instanceId, params) {
+      return `已请求执行电源操作 action=${params.action}（${POWER_ACTION_LABELS[params.action]}）。`
+        + '服务端 msg 可能与本次请求动作不一致；最终状态请以 simpfun_instance 的实例状态和终端日志为准。';
+    },
   },
 
   traffic_mode: {
