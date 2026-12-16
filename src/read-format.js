@@ -4,6 +4,8 @@
  */
 
 import { authGuidance } from './auth-state.js';
+import { failureFromApiResult, toToolError, throwIfAborted } from './errors.js';
+import { safeGet, safeText } from './safe-text.js';
 
 /** 渲染 Onecmd 菜单树的最大行数（含截断标记行）。 */
 export const ONECMD_MAX_LINES = 200;
@@ -405,8 +407,10 @@ export function renderDetail(data) {
 
 /** 把失败值渲染为中文文案：凭据引导、任务队列与 402 专项文案，其余结构化错误。 */
 export function renderApiFailure(result, state) {
+  const failure = failureFromApiResult(result);
+  result = { kind: failure.category, status: failure.status, code: failure.upstreamCode, msg: failure.message };
   if (result.kind === 'auth-invalid') {
-    return authGuidance({ ...state, state: 'invalid' });
+    return safeText(authGuidance({ state: 'invalid', username: safeText(safeGet(state, 'username'), { fallback: '' }), statusDetail: safeGet(state, 'statusDetail') }));
   }
   if (result.kind === 'auth-blocked') {
     return authGuidance({ ...state, state: 'blocked' });
@@ -430,4 +434,13 @@ export function renderApiFailure(result, state) {
   const code = result.code != null ? `，业务码 ${result.code}` : '';
   const msg = result.msg != null ? result.msg : '（无详细信息）';
   return `请求失败（${label}${status}${code}）：${msg}`;
+}
+
+/** 在工具执行出口抛出 API 真实失败，纯渲染函数继续返回文案。 */
+export function throwApiFailure(result, state, signal) {
+  throwIfAborted(signal);
+  const failure = failureFromApiResult(result);
+  const error = toToolError(failure, { message: renderApiFailure(result, state) });
+  if (failure.aborted) error.name = 'AbortError';
+  throw error;
 }

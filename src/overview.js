@@ -1,6 +1,6 @@
 /** Read-only overview scheduling, isolated from tools and mutations. */
 import { normalizeResult } from './normalize.js';
-import { maskSecrets } from './api-client.js';
+import { maskSecrets } from './safe-text.js';
 
 export function retryDeadline(value, now, fallback = 2000) {
   if (typeof value === 'string' && /^[0-9]+(?:[.][0-9]+)?$/.test(value.trim())) {

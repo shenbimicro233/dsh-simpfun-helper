@@ -3,6 +3,10 @@
  * 返回值 msg/rawText 一律先过 maskSecrets（data 不脱敏，登录等业务需要 token 原值）。
  */
 
+import { safeText } from './safe-text.js';
+import { runDetached } from './error-boundaries.js';
+export { maskSecrets } from './safe-text.js';
+
 const DEFAULT_TIMEOUT_MS = 30000;
 const RAW_TEXT_LIMIT = 200;
 
@@ -11,26 +15,8 @@ const NETWORK_FALLBACK_MSG = '网络请求失败';
 const CANCELLED_MSG = '请求已取消';
 const BODY_READ_FAIL_MSG = '响应读取失败';
 
-/** Mask credentials in diagnostic text; non-string input is returned unchanged. */
-export function maskSecrets(text) {
-  if (typeof text !== 'string') return text;
-  let out = text;
-  out = out.replace(/(UID:[^:\s]+:[A-Za-z0-9]+)/g, '[已脱敏]');
-  out = out.replace(/(sftps?):\/\/[^\s\/@]+@/g, '$1://[已脱敏]@');
-  out = out.replace(/((['"])(?:password|passwd|token|secret|authorization)\2\s*:\s*)(['"])[^'"]*\3/gi, '$1$3[已脱敏]$3');
-  out = out.replace(/((?:^|\n)[ \t]*(?:password|passwd)[ \t]*:[ \t]*)([^\n]+)/gi, '$1[已脱敏]');
-  out = out.replace(/(?<!["'])\bauthorization(\s*[:=]\s*)(Bearer\s+)?[^\s,;}]+/gi, 'authorization$1$2[已脱敏]');
-  out = out.replace(/(?<!["'])\b(password|passwd|token|secret)(\s*[:=]\s*)([^\s,;}]+)/gi, '$1$2[已脱敏]');
-  out = out.replace(/\bBearer\s+\S+/gi, 'Bearer [已脱敏]');
-  return out;
-}
-
-function truncate(text, limit = RAW_TEXT_LIMIT) {
-  return text.length > limit ? text.slice(0, limit) : text;
-}
-
-function failure(kind, status, code, msg) {
-  return { ok: false, kind, status, code, msg: maskSecrets(msg) };
+function failure(kind, status, code, msg, secrets = []) {
+  return { ok: false, kind, status, code, msg: safeText(msg, { secrets }) };
 }
 
 function looksLikeHtml(text) {
@@ -109,11 +95,15 @@ export function createApiClient({ baseUrl = 'https://api.simpfun.cn', timeoutMs 
     const timeoutSnapshot = readTimeoutMs();
     const url = buildUrl(path, query);
     const headers = {};
+    const secrets = [];
     let body;
     if (form != null) {
       const built = formEncoding === 'multipart' ? buildMultipart(form) : buildUrlencoded(form);
       headers['Content-Type'] = built.contentType;
       body = built.body;
+      for (const key of ['password', 'passwd', 'token', 'secret', 'username', 'user_name']) {
+        if (typeof form[key] === 'string' && form[key] !== '') secrets.push(form[key]);
+      }
     }
     if (typeof getToken === 'function') {
       let token;
@@ -122,7 +112,10 @@ export function createApiClient({ baseUrl = 'https://api.simpfun.cn', timeoutMs 
       } catch {
         token = undefined;
       }
-      if (token) headers['Authorization'] = String(token);
+      if (token) {
+        headers['Authorization'] = String(token);
+        secrets.push(headers['Authorization']);
+      }
     }
 
     const controller = new AbortController();
@@ -151,8 +144,8 @@ export function createApiClient({ baseUrl = 'https://api.simpfun.cn', timeoutMs 
     } catch (err) {
       if (timedOut) return failure('timeout', 0, undefined, '请求超时（' + timeoutSnapshot + 'ms）');
       if (externallyAborted) return failure('network', 0, 'ABORTED', CANCELLED_MSG);
-      const detail = err && err.message ? '（' + maskSecrets(String(err.message)) + '）' : '';
-      return failure('network', 0, undefined, NETWORK_FALLBACK_MSG + detail);
+      const detail = safeText(err, { secrets, limit: 400, fallback: '' });
+      return failure('network', 0, undefined, NETWORK_FALLBACK_MSG + (detail ? '（' + detail + '）' : ''), secrets);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onExternalAbort);
@@ -174,32 +167,28 @@ export function createApiClient({ baseUrl = 'https://api.simpfun.cn', timeoutMs 
 
     let result;
     if (html) {
-      result = failure('server', status, bodyCode, bodyMsg || HTML_FALLBACK_MSG);
+      result = failure('server', status, bodyCode, bodyMsg || HTML_FALLBACK_MSG, secrets);
     } else if (status >= 200 && status < 300) {
       result = { ok: true, status, data: parsed ? parsedBody : null };
-      if (!parsed) result.rawText = truncate(maskSecrets(text));
+      if (!parsed) result.rawText = safeText(text, { limit: RAW_TEXT_LIMIT, secrets });
     } else if (status >= 500) {
-      result = failure('server', status, bodyCode, bodyMsg || '服务端错误（HTTP ' + status + '）');
+      result = failure('server', status, bodyCode, bodyMsg || '服务端错误（HTTP ' + status + '）', secrets);
     } else if (status === 401) {
       if (bodyMsg && bodyMsg.includes('未登录')) {
-        result = failure('auth-invalid', status, bodyCode, bodyMsg);
+        result = failure('auth-invalid', status, bodyCode, bodyMsg, secrets);
       } else {
-        result = failure('auth-blocked', status, bodyCode, bodyMsg || '请求被拒绝（HTTP 401）');
+        result = failure('auth-blocked', status, bodyCode, bodyMsg || '请求被拒绝（HTTP 401）', secrets);
       }
     } else if (status === 403 && bodyMsg && bodyMsg.includes('账号验证失败')) {
-      result = failure('auth-invalid', status, bodyCode, bodyMsg);
+      result = failure('auth-invalid', status, bodyCode, bodyMsg, secrets);
     } else {
-      result = failure('http', status, bodyCode, bodyMsg || 'HTTP ' + status + ' 请求失败');
+      result = failure('http', status, bodyCode, bodyMsg || 'HTTP ' + status + ' 请求失败', secrets);
     }
 
     if (status === 429) result.retryAfter = res.headers?.get?.('retry-after') ?? null;
 
     if (!result.ok && (result.kind === 'auth-invalid' || result.kind === 'auth-blocked') && typeof onAuthFailure === 'function') {
-      try {
-        Promise.resolve(onAuthFailure(result)).catch(() => {});
-      } catch {
-        // 异步触发、异常吞掉
-      }
+      void runDetached(() => onAuthFailure(result), { operation: 'api-auth-failure', domain: 'auth', secrets });
     }
     return result;
   }

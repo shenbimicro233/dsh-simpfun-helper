@@ -5,6 +5,7 @@
  */
 
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { runTool } from '../src/errors.js';
 import { windowLines, WINDOW_MAX_CHARS } from '../src/read-format.js';
 import {
   DEFAULT_DOCS_ONLINE_INDEX_URL,
@@ -79,12 +80,14 @@ export function docsReadTool(deps) {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args, exec) {
+      return runTool(async () => {
       const signal = exec?.signal;
       const page = await readOnlineDoc(resolveWeb(), readConfig(), args.slug, {
         now: deps?.now,
         signal,
       });
       return renderOnlineRead(page, args);
+      }, { signal: exec?.signal });
     },
   });
 }

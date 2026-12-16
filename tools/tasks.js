@@ -3,15 +3,19 @@
  */
 import { authGuidance, authState } from '../src/auth-state.js';
 import { normalizeResult } from '../src/normalize.js';
-import { renderApiFailure } from '../src/read-format.js';
+import { renderApiFailure, throwApiFailure } from '../src/read-format.js';
+import { runTool } from '../src/errors.js';
 import { renderScheduleList, renderTaskList, renderTotalQueue } from '../src/tasks.js';
 
 /** 执行一次 simpfun_tasks 调用（只读；返回中文字符串）。 */
-export async function runSimpfunTasks(ctx, deps, args, exec = {}) {
+export async function runSimpfunTasks(ctx, deps, args, exec = {}, options = {}) {
   const state = await authState(ctx);
   if (state.state === 'absent' || state.state === 'invalid') return authGuidance(state);
   const api = deps && deps.api;
-  if (!api) return '插件内部错误：API 客户端未注入。';
+  if (!api) {
+    if (options.throwFailures) throw new Error('插件内部错误：API 客户端未注入。');
+    return '插件内部错误：API 客户端未注入。';
+  }
   const mode = args && args.operation;
   if (mode !== 'list' && mode !== 'queue') {
     return `不支持的操作类型 ${JSON.stringify(args && args.operation) ?? 'undefined'}；可用操作：list / queue。`;
@@ -27,7 +31,7 @@ export async function runSimpfunTasks(ctx, deps, args, exec = {}) {
     result = await api.get('/api/ins/' + encodeURIComponent(instanceId) + '/tasks', { signal: exec && exec.signal });
   }
   const normalized = normalizeResult(result);
-  if (!normalized.ok) return renderApiFailure(normalized, state);
+  if (!normalized.ok) return options.throwFailures ? throwApiFailure(normalized, state, exec.signal) : renderApiFailure(normalized, state);
   return mode === 'queue' ? renderTotalQueue(normalized.data) : renderTaskList(normalized.data);
 }
 
@@ -52,7 +56,7 @@ export async function registerTasksTools(ctx, config, deps) {
       render: (_args, value) => [{ type: 'text', text: String(value) }],
     },
     async execute(args, exec) {
-      return runSimpfunTasks(ctx, deps, args, exec);
+      return runTool(() => runSimpfunTasks(ctx, deps, args, exec, { throwFailures: true }), { signal: exec?.signal });
     },
   }));
 }

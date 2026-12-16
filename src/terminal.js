@@ -5,7 +5,8 @@
  */
 
 import { normalizeResult } from './normalize.js';
-import { maskSecrets } from './api-client.js';
+import { safeGet, safeText } from './safe-text.js';
+import { createFailure, failureFromApiResult, failureFromError } from './errors.js';
 
 /** exec 默认静默窗口（毫秒）：最后一帧后等待多久判定输出结束。 */
 export const DEFAULT_QUIET_MS = 2500;
@@ -58,23 +59,11 @@ export function frameToLines(raw) {
 }
 
 function safeTerminalText(value, authToken) {
-  let text = maskSecrets(typeof value === 'string' ? value : String(value ?? ''));
-  if (typeof authToken === 'string' && authToken !== '') text = text.split(authToken).join('[已脱敏]');
-  return text.slice(0, OUTPUT_LIMIT);
-}
-
-function safeTerminalError(error) {
-  let detail;
-  try {
-    detail = error && typeof error.message === 'string' ? error.message : String(error);
-  } catch {
-    detail = '未知终端请求异常';
-  }
-  return maskSecrets(detail).slice(0, 500);
+  return safeText(value, { limit: OUTPUT_LIMIT, secrets: [authToken], fallback: '' });
 }
 
 function tailJoin(chunks, limit, authToken) {
-  let text = chunks.join('\n');
+  let text = safeText(chunks.join('\n'), { limit: Number.MAX_SAFE_INTEGER, secrets: [authToken], fallback: '' });
   if (text.length > limit) text = '…（前段已截断）\n' + text.slice(text.length - limit);
   return safeTerminalText(text, authToken);
 }
@@ -110,6 +99,7 @@ export function runTerminalSession({ socketUrl, authToken, commands = [], pullLo
     let flushed = false;
     let jwtNoiseMsg = null;
     let ws;
+    let commandSent = false;
 
     const settle = (result) => {
       if (settled) return;
@@ -118,9 +108,14 @@ export function runTerminalSession({ socketUrl, authToken, commands = [], pullLo
       clearTimeout(hardTimer);
       clearTimeout(graceTimer);
       clearTimeout(flushFallbackTimer);
-      if (signal) signal.removeEventListener('abort', onAbort);
-      try { if (ws && ws.readyState <= 1) ws.close(); } catch { /* 尽力而为 */ }
-      const safeResult = { ...result };
+      try { signal?.removeEventListener('abort', onAbort); } catch { /* 清理已终结。 */ }
+      try { if (ws && ws.readyState <= 1) Promise.resolve(ws.close()).catch(() => {}); } catch { /* 关闭失败已终结。 */ }
+      const safeResult = { ...result, commandSent };
+      if (!safeResult.ok) {
+        safeResult.aborted = result.aborted === true || signal?.aborted === true;
+        safeResult.unknown = commandSent;
+        safeResult.output = tailJoin(chunks, OUTPUT_LIMIT, authToken);
+      }
       if (typeof safeResult.output === 'string') safeResult.output = safeTerminalText(safeResult.output, authToken);
       if (typeof safeResult.msg === 'string') safeResult.msg = safeTerminalText(safeResult.msg, authToken).slice(0, 500);
       if (typeof safeResult.stage === 'string') safeResult.stage = safeTerminalText(safeResult.stage, authToken).slice(0, 80);
@@ -128,12 +123,13 @@ export function runTerminalSession({ socketUrl, authToken, commands = [], pullLo
     };
 
     const armQuiet = () => {
+      if (settled) return;
       clearTimeout(quietTimer);
       quietTimer = setTimeout(() => settle({ ok: true, output: tailJoin(chunks, OUTPUT_LIMIT, authToken) }), quietMs);
     };
 
     function onAbort() {
-      settle({ ok: false, stage: 'connect', msg: '终端会话已取消。' });
+      settle({ ok: false, aborted: true, stage: commandSent ? 'execute' : 'connect', msg: '终端会话已取消。' });
     }
     if (signal) {
       if (signal.aborted) return settle({ ok: false, stage: 'connect', msg: '终端会话已取消。' });
@@ -147,15 +143,24 @@ export function runTerminalSession({ socketUrl, authToken, commands = [], pullLo
     }, Math.max(totalMs, AUTH_TIMEOUT_MS));
 
     const send = (payload) => {
-      try { ws.send(JSON.stringify(payload)); } catch { /* 连接可能已关，由 close/error 收口 */ }
+      if (settled) return false;
+      if (payload.event === 'send command') commandSent = true;
+      try {
+        const sent = ws.send(JSON.stringify(payload));
+        Promise.resolve(sent).catch(error => settle({ ok: false, stage: 'send', msg: '终端发送失败：' + safeTerminalText(error, authToken) }));
+        return true;
+      } catch (error) {
+        settle({ ok: false, stage: 'send', msg: '终端发送失败：' + safeTerminalText(error, authToken) });
+        return false;
+      }
     };
 
     /** 发出排队帧（send logs / 命令）并启动静默窗口；仅执行一次。 */
     const flushPending = () => {
-      if (flushed) return;
+      if (settled || flushed) return;
       flushed = true;
       clearTimeout(flushFallbackTimer);
-      for (const frame of pendingFrames) send(frame);
+      for (const frame of pendingFrames) if (!send(frame)) return;
       if (pendingFrames.length > 0) armQuiet();
     };
 
@@ -163,13 +168,25 @@ export function runTerminalSession({ socketUrl, authToken, commands = [], pullLo
       // wsFactory 可能是箭头函数（不可 new），工厂形式直接调用；默认路径才走 new。
       ws = wsFactory ? wsFactory(socketUrl) : new WS(socketUrl);
     } catch (err) {
-      return settle({ ok: false, stage: 'connect', msg: '终端连接创建失败：' + (err && err.message ? err.message : String(err)) });
+      return settle({ ok: false, stage: 'connect', msg: '终端连接创建失败：' + safeTerminalText(err, authToken) });
     }
 
-    const add = (name, handler) => ws.addEventListener(name, handler);
+    const add = (name, handler) => {
+      try {
+        ws.addEventListener(name, event => {
+          if (settled) return;
+          try { handler(event); } catch (error) {
+            settle({ ok: false, stage: 'callback', msg: '终端事件处理失败：' + safeTerminalText(error, authToken) });
+          }
+        });
+      } catch (error) {
+        settle({ ok: false, stage: 'connect', msg: '终端事件注册失败：' + safeTerminalText(error, authToken) });
+      }
+    };
 
     add('open', () => {
-      send({ event: 'auth', args: [authToken] });
+      if (!send({ event: 'auth', args: [authToken] })) return;
+      if (settled) return;
       // 待发帧统一排在 auth success 之后（同拍发出的命令会被服务端丢弃）
       if (pullLogs) pendingFrames.push({ event: 'send logs', args: [] });
       for (const command of commands) pendingFrames.push({ event: 'send command', args: [command] });
@@ -214,59 +231,64 @@ export function runTerminalSession({ socketUrl, authToken, commands = [], pullLo
       }
     });
 
-    add('close', () => {
+    add('close', event => {
       if (!authOk && jwtNoiseMsg) settle({ ok: false, stage: 'auth', msg: jwtNoiseMsg });
+      else if (safeGet(event, 'code') && ![1000, 1001].includes(safeGet(event, 'code'))) settle({ ok: false, stage: 'connect', msg: '终端连接异常关闭。' });
+      else if (!authOk && !flushed) settle({ ok: false, stage: 'connect', msg: '终端连接在鉴权完成前关闭。' });
       else settle({ ok: true, output: tailJoin(chunks, OUTPUT_LIMIT, authToken) });
     });
 
     add('error', () => {
       if (settled) return;
-      settle(sawAnyFrame
-        ? { ok: true, output: tailJoin(chunks, OUTPUT_LIMIT, authToken) }
-        : { ok: false, stage: 'connect', msg: '终端连接失败（WebSocket 错误），请确认实例在线后重试。' });
+      settle({ ok: false, stage: 'connect', msg: '终端连接失败（WebSocket 错误），请确认实例在线后重试。' });
     });
   });
 }
 
-/** 获取终端连接信息并建立一次会话；返回模型可见文案。 */
-export async function runTerminal(deps, args, mode, exec = {}) {
+/** 获取终端连接信息并保留执行状态、取消和结果未知事实。 */
+export async function runTerminalOutcome(deps, args, mode, exec = {}) {
+  const failed = (text, spec = {}) => ({ ok: false, text, failure: createFailure({
+    code: 'SIMPFUN_TERMINAL_FAILED', domain: 'terminal', category: 'internal', message: text, ...spec,
+  }), aborted: spec.aborted === true, unknown: spec.unknown === true });
   const api = deps && deps.api;
-  if (!api) return '插件内部错误：API 客户端未注入。';
+  if (!api) return failed('插件内部错误：API 客户端未注入。');
   const instanceId = args && args.instanceId;
   if (typeof instanceId !== 'string' || instanceId.trim() === '') {
-    return 'instanceId 不能为空：请提供目标实例 ID（serverid，字符串形式）。';
+    return failed('instanceId 不能为空：请提供目标实例 ID（serverid，字符串形式）。');
   }
+  if (exec.signal?.aborted) return failed('终端会话已取消。', { code: 'SIMPFUN_TERMINAL_ABORTED', category: 'aborted', aborted: true });
   const path = '/api/ins/' + encodeURIComponent(instanceId) + '/ws';
-  // 先过 normalizeResult 再解读 body；业务失败与 HTTP 失败走同一 __failure 透传
-  // （tools 层统一渲染），避免落到「终端连接信息不完整」的误报。
   let rawInfo;
   try {
     rawInfo = await api.get(path, { signal: exec.signal });
   } catch (error) {
-    return {
-      __failure: {
+    const apiFailure = {
         ok: false,
         kind: 'network',
         status: 0,
         code: 'TERMINAL_REQUEST_FAILED',
-        msg: '终端连接信息请求失败：' + safeTerminalError(error),
-      },
+        msg: '终端连接信息请求失败：' + safeText(error),
     };
+    return { ...failed(apiFailure.msg, failureFromError(error, {
+      code: 'SIMPFUN_TERMINAL_REQUEST_FAILED', domain: 'terminal', aborted: exec.signal?.aborted === true,
+    })), apiFailure };
   }
   const info = normalizeResult(rawInfo);
-  if (!info.ok) return { __failure: info };
+  if (!info.ok) return { ...failed(info.msg, failureFromApiResult(info)), apiFailure: info };
+  if (exec.signal?.aborted) return failed('终端会话已取消。', { code: 'SIMPFUN_TERMINAL_ABORTED', category: 'aborted', aborted: true });
   const data = (info.data && info.data.data) || {};
   const socket = data.socket;
   const token = data.token;
   if (!isSocketUrl(socket) || typeof token !== 'string' || token === '') {
-    return '终端连接信息不完整：服务端未返回有效的 socket 地址或鉴权 token。';
+    return failed('终端连接信息不完整：服务端未返回有效的 socket 地址或鉴权 token。');
   }
   if (mode === 'info') {
     let host = socket;
     try { const u = new URL(socket); host = u.protocol + '//' + u.host + u.pathname; } catch { /* 保留原文 */ }
-    return '终端 WebSocket 地址：' + host
+    const text = '终端 WebSocket 地址：' + host
       + '\n鉴权 token 已就绪（不展示）。连接协议：连接后发送 {"event":"auth","args":[<token>]}，命令帧 {"event":"send command","args":[<命令>]}。'
       + '\n执行命令请使用 simpfun_terminal 的 exec 操作，是否需要确认取决于当前 DSH 会话权限。';
+    return { ok: true, text: safeTerminalText(text, token) };
   }
   const quietMs = Math.min(Math.max(Number(args.waitMs) || 0, 800), 8000);
   const session = await runTerminalSession({
@@ -276,10 +298,26 @@ export async function runTerminal(deps, args, mode, exec = {}) {
     pullLogs: mode === 'logs',
     quietMs,
     signal: exec.signal,
+    wsFactory: deps.wsFactory,
   });
-  if (!session.ok) return '终端会话失败（' + safeTerminalText(session.stage, token) + '）：' + safeTerminalText(session.msg, token);
+  if (!session.ok) {
+    let text = '终端会话失败（' + safeTerminalText(session.stage, token) + '）：' + safeTerminalText(session.msg, token);
+    if (session.unknown) text += '\n命令可能已发送，变更结果未知；请核对远端，勿直接重放。';
+    if (session.output) text += '\n已收集的部分输出：\n' + session.output;
+    return { ...failed(text, {
+      code: session.unknown ? 'SIMPFUN_TERMINAL_UNKNOWN' : session.aborted ? 'SIMPFUN_TERMINAL_ABORTED' : 'SIMPFUN_TERMINAL_FAILED',
+      category: session.unknown ? 'unknown' : session.aborted ? 'aborted' : 'transport',
+      stage: session.stage, unknown: session.unknown, aborted: session.aborted,
+    }), output: session.output, commandSent: session.commandSent };
+  }
   const output = safeTerminalText(session.output.trim(), token);
-  if (output === '') return '（会话已建立，静默窗口内没有新输出。）';
+  if (output === '') return { ok: true, text: '（会话已建立，静默窗口内没有新输出。）' };
   const hint = mode === 'exec' ? unknownCommandHint(output) : '';
-  return hint ? output + '\n' + hint : output;
+  return { ok: true, text: hint ? output + '\n' + hint : output };
+}
+
+/** 将终端结果投影为现有文本与 API 失败形态。 */
+export async function runTerminal(deps, args, mode, exec = {}) {
+  const outcome = await runTerminalOutcome(deps, args, mode, exec);
+  return outcome.apiFailure ? { __failure: outcome.apiFailure } : outcome.text;
 }

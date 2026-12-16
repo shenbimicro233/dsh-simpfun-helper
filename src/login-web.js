@@ -8,6 +8,8 @@
  */
 
 import { API_TOKEN_KEY } from './credentials.js';
+import { safeText } from './safe-text.js';
+import { runDetached } from './error-boundaries.js';
 
 /** 登录页路由（prefix 注册，同前缀的 /state 子路径一并接管）。 */
 const ROUTE_PATH = '/simpfun/auth';
@@ -147,7 +149,7 @@ export function createLoginWebBridge(ctx) {
 
   /** 通知进入轮询可见列表（dsh-authorization 的 notify 为 fire-and-forget）。 */
   function pushNotice(notice) {
-    const message = notice && typeof notice.message === 'string' ? notice.message : '';
+    const message = safeText(notice, { fallback: '' });
     noticeSeq += 1;
     notices.push({ seq: noticeSeq, message });
     while (notices.length > MAX_NOTICES) notices.shift();
@@ -186,7 +188,7 @@ export function createLoginWebBridge(ctx) {
       error = new Error(DECLINE_MESSAGE);
       try {
         if (ctx.authorization && typeof ctx.authorization.cancel === 'function') {
-          ctx.authorization.cancel(API_TOKEN_KEY);
+          await runDetached(() => ctx.authorization.cancel(API_TOKEN_KEY), { operation: 'login-bridge-cancel', domain: 'auth' });
         }
       } catch {
         // 撤回为尽力而为：seam 侧 signal.aborted 同样归结为 cancelled
@@ -227,8 +229,8 @@ export function createLoginWebBridge(ctx) {
       prompt: pending
         ? {
           kind: pending.prompt && pending.prompt.kind,
-          message: (pending.prompt && pending.prompt.message) || '',
-          placeholder: (pending.prompt && pending.prompt.placeholder) || '',
+          message: safeText(pending.prompt && pending.prompt.message, { fallback: '' }),
+          placeholder: safeText(pending.prompt && pending.prompt.placeholder, { fallback: '' }),
         }
         : null,
       notices,
@@ -239,7 +241,7 @@ export function createLoginWebBridge(ctx) {
   function submit(fields) {
     const entry = pending;
     if (!entry) {
-      return { ok: false, error: '当前没有待回答的输入' };
+      return { ok: false, code: 'NO_PENDING_PROMPT', error: '当前没有待回答的输入' };
     }
     const kind = entry.prompt && entry.prompt.kind;
     const value = kind === 'secret' ? (fields.passwd || '') : (fields.username || '');

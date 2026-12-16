@@ -5,8 +5,9 @@
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { authState, authGuidance } from '../src/auth-state.js';
 import { normalizeResult } from '../src/normalize.js';
-import { maskSecrets } from '../src/api-client.js';
-import { windowLines, isProbablyBinary, renderApiFailure, WINDOW_DEFAULT_LIMIT } from '../src/read-format.js';
+import { maskSecrets } from '../src/safe-text.js';
+import { runTool } from '../src/errors.js';
+import { windowLines, isProbablyBinary, throwApiFailure, WINDOW_DEFAULT_LIMIT } from '../src/read-format.js';
 
 /** 注册 simpfun_file_read 工具。 */
 export function registerFileReadTool(ctx, config, deps) {
@@ -39,13 +40,14 @@ export function registerFileReadTool(ctx, config, deps) {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args, exec) {
+      return runTool(async () => {
       const state = await authState(ctx);
       if (state.state === 'absent' || state.state === 'invalid') return authGuidance(state);
       const api = deps && deps.api;
-      if (!api) return '插件内部错误：API 客户端未注入。';
+      if (!api) throw new Error('插件内部错误：API 客户端未注入。');
       const path = '/api/ins/' + encodeURIComponent(args.instanceId) + '/file/fetch';
       const result = normalizeResult(await api.get(path, { query: { path: args.path }, signal: exec && exec.signal }));
-      if (!result.ok) return renderApiFailure(result, state);
+      if (!result.ok) return throwApiFailure(result, state);
       const content = result.data && result.data.content;
       if (typeof content !== 'string') return '（服务端未返回文件内容）';
       if (isProbablyBinary(content)) {
@@ -59,6 +61,7 @@ export function registerFileReadTool(ctx, config, deps) {
       // 先对原始内容脱敏再做行窗口：行号前缀会让"行首 password"类正则失配，故不可只依赖最终整体脱敏。
       const safe = maskSecrets(content);
       return maskSecrets(header + '\n' + windowLines(safe, { offset, limit }));
+      }, { signal: exec?.signal });
     },
   }));
 }

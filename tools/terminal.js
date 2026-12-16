@@ -6,7 +6,9 @@
  * - logs：连接并拉取历史输出（send logs）——只读免审批；
  * - exec：连接并执行一条命令；按 DSH 当前会话权限决定是否需要本次确认。
  */
-import { runTerminal } from '../src/terminal.js';
+import { runTerminalOutcome } from '../src/terminal.js';
+import { createFailure, runTool, toToolError } from '../src/errors.js';
+import { maskSecrets } from '../src/safe-text.js';
 import { authGuidance, authState } from '../src/auth-state.js';
 import { normalizeResult } from '../src/normalize.js';
 import { renderApiFailure } from '../src/read-format.js';
@@ -27,12 +29,12 @@ const COMMAND_MAX = 200;
 
 /** 审批问题文案。 */
 function terminalQuestion(instanceId, command) {
-  return `将在实例 ${instanceId} 的终端执行命令：${sanitizeApprovalText(command, COMMAND_MAX)}`;
+  return `将在实例 ${instanceId} 的终端执行命令：${sanitizeApprovalText(maskSecrets(command), COMMAND_MAX)}`;
 }
 
 /** 审批详情文案（三选项及实例级持久授权语义）。 */
 function terminalDetail(instanceId, command) {
-  const shownCommand = sanitizeApprovalText(command, COMMAND_MAX);
+  const shownCommand = sanitizeApprovalText(maskSecrets(command), COMMAND_MAX);
   return '即将通过 WebSocket 终端通道向实例发送一条命令并收集其输出。命令对服务器的影响等同在控制台手敲，可能改变服务器状态。'
     + `实例 ${instanceId}，命令：${shownCommand}。允许：仅本次执行；总是允许：本次执行，并对实例 ${instanceId} 今后所有终端命令免审批。该授权会对共享此插件配置的会话生效，可在简幻欢设置的免审批操作列表中删除 terminal:exec:${instanceId} 撤销；命令文本不会写入授权名单。拒绝：取消，不建立任何连接。本确认属于插件的持久授权层；DSH 会话审批策略决定本次能否询问。`;
 }
@@ -89,27 +91,28 @@ function validateExec(args) {
 
 /** 后台任务 label：单行描述操作（命令脱敏截断，不含 token）。 */
 function buildTerminalLabel(callArgs, mode) {
-  if (mode === 'exec') return `exec ${sanitizeApprovalText(String(callArgs.command ?? ''), 60)}（实例 ${callArgs.instanceId}）`;
+  if (mode === 'exec') return `exec ${sanitizeApprovalText(maskSecrets(String(callArgs.command ?? '')), 60)}（实例 ${callArgs.instanceId}）`;
   if (mode === 'logs') return `logs（实例 ${callArgs.instanceId}）`;
   return `info（实例 ${callArgs.instanceId}）`;
 }
 
-/** 终端执行段（同步与后台共用）：连接并收集输出；__failure 经 renderApiFailure 渲染。 */
+/** 执行终端工作并保留结果事实，最后生成展示文本。 */
 async function executeTerminalWork(deps, callArgs, mode, state, { signal, persistNote, permissionNote }) {
   let outcome;
   try {
-    outcome = await runTerminal(deps, callArgs, mode, { signal });
+    outcome = await runTerminalOutcome(deps, callArgs, mode, { signal });
   } catch {
-    return ['终端操作异常：调用未完成，敏感错误详情已隐藏。', persistNote, permissionNote].filter(Boolean).join('\n');
+    const text = '终端操作异常：调用未完成，敏感错误详情已隐藏。';
+    outcome = { ok: false, text, aborted: signal?.aborted === true, failure: createFailure({
+      code: 'SIMPFUN_TERMINAL_FAILED', domain: 'terminal', message: text, aborted: signal?.aborted === true,
+    }) };
   }
-  const text = outcome && typeof outcome === 'object' && outcome.__failure
-    ? renderApiFailure(normalizeResult(outcome.__failure), state)
-    : outcome;
-  return [text, persistNote, permissionNote].filter(Boolean).join('\n');
+  const text = outcome.apiFailure ? renderApiFailure(normalizeResult(outcome.apiFailure), state) : outcome.text;
+  return { ...outcome, text: [text, persistNote, permissionNote].filter(Boolean).join('\n') };
 }
 
 /** 执行一次 simpfun_terminal 调用：校验 → 登录态预检 → 按当前会话策略分支（审批先行）→ 后台或同步执行。 */
-export async function runSimpfunTerminal(ctx, deps, args, exec = {}, config = {}) {
+export async function runSimpfunTerminal(ctx, deps, args, exec = {}, config = {}, options = {}) {
   const mode = args && args.operation;
   if (mode !== 'info' && mode !== 'logs' && mode !== 'exec') {
     return `不支持的操作类型 ${JSON.stringify(args && args.operation) ?? 'undefined'}；可用操作：info / logs / exec。`;
@@ -192,10 +195,7 @@ export async function runSimpfunTerminal(ctx, deps, args, exec = {}, config = {}
     } else {
       const started = startTerminalBackgroundJob(jobs, {
         label: buildTerminalLabel(callArgs, mode),
-        execute: async ({ signal }) => {
-          const text = await work(signal);
-          return { ok: true, text };
-        },
+        execute: ({ signal }) => work(signal),
       }, exec);
       if (started.ok) {
         return `终端操作已转入后台：任务 ${started.jobId}（可用 job_output 读取、job_list 查看、job_kill 取消；完成时自动通知）。`;
@@ -203,7 +203,14 @@ export async function runSimpfunTerminal(ctx, deps, args, exec = {}, config = {}
       degradeNote = '后台任务服务不可用，已同步执行。\n';
     }
   }
-  return degradeNote + await work(exec && exec.signal);
+  const outcome = await work(exec && exec.signal);
+  const text = degradeNote + outcome.text;
+  if (!outcome.ok && options.throwFailures) {
+    const error = toToolError(text, { limit: 8192 });
+    if (outcome.aborted && !outcome.unknown) error.name = 'AbortError';
+    throw error;
+  }
+  return text;
 }
 
 /** 注册 simpfun_terminal 工具。 */
@@ -235,7 +242,7 @@ export async function registerTerminalTools(ctx, config, deps) {
     },
     isConcurrencySafe: () => false,
     async execute(args, exec) {
-      return runSimpfunTerminal(ctx, deps, args, exec, config);
+      return runTool(() => runSimpfunTerminal(ctx, deps, args, exec, config, { throwFailures: true }), { limit: 8192 });
     },
   }));
 }

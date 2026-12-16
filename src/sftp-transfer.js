@@ -7,7 +7,7 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { checkLocalPath, pathKey, resolveLocalPath, sanitizeApprovalText } from './validate.js';
-import { maskSecrets } from './api-client.js';
+import { maskSecrets } from './safe-text.js';
 import { formatBytes } from './read-format.js';
 
 /** 目录遍历安全上限：超过即拒绝预览（防止超大树拖垮确认卡）。 */
@@ -371,7 +371,7 @@ export function renderBatchQuestion({ preview, instanceId, concurrency, resume }
   if (skipped.length) lines.push(`不传输 ${skipped.length} 项（符号链接/非常规文件）。`);
   if (outsideRoots) lines.push(singleDir ? '该目录不在插件配置 localFileRoots 内（本次一次性授权）。' : '包含 localFileRoots 配置目录外的来源（本次一次性授权）。');
   if (operation === 'delete') lines.push('仅删除指定文件或空目录，不递归。删除后无法撤销。');
-  if (operation === 'upload') lines.push('远程已存在的同名文件将被覆盖，确认后新增或已变化的本地文件不会传输。上传成功后将尝试按 start.sh 同步属主与权限（未能同步时会在结果中注明）。');
+  if (operation === 'upload') lines.push('远程已存在的同名文件将被覆盖，确认后新增或已变化的本地文件不会传输。上传不会修改属主或权限；如出现权限/乱码问题，再用 simpfun_action 的 fix_permission_and_charset 修复。');
   if (operation === 'download' && files.length > 1) lines.push(`覆盖已有文件数量：${files.filter(f => f.overwrite.exists).length}。`);
   if (resume && operation !== 'delete') lines.push('按长度续传，不验证已有内容前缀。');
   lines.push(`并发上限 ${concurrency}，可能部分成功。取消后停止领取新项，已完成项不回滚。`);
@@ -383,7 +383,7 @@ const marks = { done: '✔', failed: '✘', aborted: '⊘', 'not-started': '…'
 export function itemLine(item) {
   const from = item.rel ? `${clean(item.rel, 90)} → ` : '';
   const to = item.local ? ` → ${clean(item.local, 90)}` : '';
-  const note = item.note && !item.note.startsWith('权限已按 start.sh 校验一致') ? `｜${clean(item.note, 200)}` : '';
+  const note = item.note ? `｜${clean(item.note, 200)}` : '';
   return `${marks[item.status]} ${from}${clean(item.remote, 100)}${to}${note}`;
 }
 

@@ -5,7 +5,9 @@
  */
 
 import { API_TOKEN_KEY, readApiTokenRecord, mutateApiToken } from './credentials.js';
-import { maskSecrets } from './api-client.js';
+import { maskSecrets, safeGet, safeText } from './safe-text.js';
+import { reportFailure, runDetached } from './error-boundaries.js';
+import { toToolError } from './errors.js';
 import { normalizeResult } from './normalize.js';
 import { isVolatileRef, readVolatile } from './config.js';
 
@@ -33,8 +35,7 @@ function isoNow() {
 
 /** 取错误消息并脱敏（防御性：任何进入日志的动态文本都不含凭据）。 */
 function errText(err) {
-  const raw = err && err.message !== undefined ? err.message : err;
-  return maskSecrets(typeof raw === 'string' ? raw : String(raw));
+  return safeText(err);
 }
 
 /** 探针结果 → 待写回的状态补丁（纯函数）：服务端结论落 valid/invalid/blocked，瞬时失败落 unknown 并保留原记录。 */
@@ -87,6 +88,7 @@ export function registerValidator(ctx, config, deps) {
   let offVolatileUpdated = null;
   let timer = null;
   let disposed = false;
+  const controllers = new Set();
 
   /** 读取当前 checkIntervalMs 快照；非正数返回 0（不启用周期定时）。 */
   function readCheckIntervalMs() {
@@ -100,23 +102,28 @@ export function registerValidator(ctx, config, deps) {
       clearInterval(timer);
       timer = null;
     }
-    const interval = readCheckIntervalMs();
+    if (disposed) return;
+    let interval;
+    try { interval = readCheckIntervalMs(); } catch (error) {
+      reportFailure(error, { operation: 'validator-config', domain: 'auth' });
+      return;
+    }
     if (interval > 0) {
       timer = setInterval(() => {
         safeProbe('interval');
       }, interval);
+      timer.unref?.();
     }
   }
 
   function log(text) {
-    console.error('[simpfun-agent] ' + text);
+    reportFailure(text, { operation: 'validator', domain: 'auth' });
   }
 
   /** 触发点包装：探针失败静默（只记前缀日志，不抛出）。 */
   function safeProbe(reason) {
-    Promise.resolve(probeImpl({ reason })).catch((err) => {
-      log('探针失败：reason=' + reason + ' error=' + errText(err));
-    });
+    if (disposed) return;
+    return runDetached(() => probeImpl({ reason }), { operation: 'validator-' + reason, domain: 'auth' });
   }
 
   /** 主动探针：读记录→60 秒复用→单飞锁→探针→写回；无记录返回 'absent'。 */
@@ -126,7 +133,9 @@ export function registerValidator(ctx, config, deps) {
 
   /** 探针核心：useCache=false 时绕过 60 秒复用窗口（懒检查确认），仍共享在途探测。 */
   async function probeImpl({ reason = 'manual', useCache = true } = {}) {
+    if (disposed) return 'absent';
     const record = await readApiTokenRecord(ctx);
+    if (disposed) return 'absent';
     if (!record || !record.payload || !record.payload.token) return 'absent';
     const token = record.payload.token;
     if (useCache && lastProbe && Date.now() - lastProbe.at < PROBE_CACHE_MS && lastProbe.token === token) {
@@ -145,43 +154,58 @@ export function registerValidator(ctx, config, deps) {
 
   async function runProbe(record, token, reason) {
     let status;
+    const controller = new AbortController();
+    controllers.add(controller);
     try {
       // 先过 normalizeResult 再解读 body：business 失败落入 transition 的 unknown 兜底，不误判 valid。
-      const result = normalizeResult(await deps.api.get('/api/auth/info'));
+      const result = normalizeResult(await deps.api.get('/api/auth/info', { signal: controller.signal }));
+      if (disposed) return 'absent';
       const patch = transition(record, normalizeProbeResult(result));
+      if (patch.statusDetail) patch.statusDetail = safeText(patch.statusDetail, { secrets: [token] });
+      let previous;
       await mutateApiToken(ctx, (cur) => {
-        if (cur === undefined || !cur.payload || !cur.payload.token) return undefined; // 记录已不存在：不改动
-        if (cur.payload.token !== token) return undefined; // 探针期间凭据已更换：不覆盖新登录
+        if (disposed) return undefined;
+        if (cur === undefined || !cur.payload || !cur.payload.token) return undefined;
+        if (cur.payload.token !== token) return undefined;
+        previous = cur;
         return { ...cur, payload: { ...cur.payload, ...patch } };
       });
       status = patch.status;
-      maybeEmitTokenInvalid(record, patch);
+      if (!previous || disposed) return disposed ? 'absent' : status;
+      const current = await readApiTokenRecord(ctx);
+      if (disposed || safeGet(safeGet(current, 'payload'), 'token') !== token) return disposed ? 'absent' : status;
+      maybeEmitTokenInvalid(previous, patch, token);
       log('凭据探针完成：status=' + status + ' reason=' + reason);
     } catch (err) {
-      log('凭据探针失败：reason=' + reason + ' error=' + errText(err));
-      throw err;
+      if (disposed) return 'absent';
+      throw toToolError(err, { secrets: [token] });
+    } finally {
+      controllers.delete(controller);
     }
-    lastProbe = { at: Date.now(), token, result: status };
+    if (!disposed) lastProbe = { at: Date.now(), token, result: status };
     return status;
   }
 
   /** 状态“变为 invalid”时发 simpfun-agent/token-invalid 事件；监听器失败被隔离。 */
-  function maybeEmitTokenInvalid(record, patch) {
-    if (patch.status !== 'invalid') return;
-    const prevStatus = record && record.payload ? record.payload.status : undefined;
-    if (prevStatus === 'invalid') return;
-    if (typeof ctx.emit !== 'function') return;
-    const payload = (record && record.payload) || {};
-    try {
-      ctx.emit(TOKEN_INVALID_EVENT, {
-        username: typeof payload.username === 'string' ? payload.username : null,
-        uid: payload.uid ?? null,
-        statusDetail: patch.statusDetail,
-        lastCheckedAt: patch.lastCheckedAt,
-      });
-    } catch {
-      // 监听器失败被隔离，不影响探针写回
-    }
+  function maybeEmitTokenInvalid(record, patch, token) {
+    if (disposed || patch.status !== 'invalid') return;
+    const payload = safeGet(record, 'payload');
+    if (safeGet(payload, 'status') === 'invalid') return;
+    const emit = safeGet(ctx, 'emit');
+    if (typeof emit !== 'function') return;
+    const username = safeGet(payload, 'username');
+    const uid = safeGet(payload, 'uid');
+    const secrets = [token];
+    const detail = {
+      username: typeof username === 'string' ? safeText(username, { secrets }) : null,
+      uid: typeof uid === 'number' && Number.isFinite(uid) ? uid
+        : typeof uid === 'string' ? safeText(uid, { secrets, limit: 80, singleLine: true }) : null,
+      statusDetail: patch.statusDetail,
+      lastCheckedAt: patch.lastCheckedAt,
+    };
+    void runDetached(() => emit.call(ctx, TOKEN_INVALID_EVENT, detail), {
+      operation: 'token-invalid-notify', domain: 'auth', secrets,
+    });
   }
 
   /**
@@ -189,14 +213,16 @@ export function registerValidator(ctx, config, deps) {
    * invalid 走完整探针确认；其他 kind 忽略。
    */
   async function handleAuthFailure(result) {
+    if (disposed) return undefined;
     const kind = result && typeof result.kind === 'string' ? result.kind : undefined;
     if (kind === 'auth-blocked') {
       const record = await readApiTokenRecord(ctx);
       if (!record || !record.payload || !record.payload.token) return 'absent';
       const token = record.payload.token;
-      const msgText = typeof result.msg === 'string' && result.msg ? '：' + maskSecrets(result.msg) : '';
+      const msgText = typeof result.msg === 'string' && result.msg ? '：' + safeText(result.msg, { secrets: [token] }) : '';
       const patch = { status: 'blocked', statusDetail: '接口返回 401（访问受限，凭据保留）' + msgText, lastCheckedAt: isoNow() };
       await mutateApiToken(ctx, (cur) => {
+        if (disposed) return undefined;
         if (cur === undefined || !cur.payload || !cur.payload.token) return undefined;
         if (cur.payload.token !== token) return undefined;
         return { ...cur, payload: { ...cur.payload, ...patch } };
@@ -205,11 +231,13 @@ export function registerValidator(ctx, config, deps) {
       return 'blocked';
     }
     if (kind === 'auth-invalid') {
+      const expectedToken = (await readApiTokenRecord(ctx))?.payload?.token;
       // 懒检查：完整探针确认一次，区分“单次抖动”与“真失效”（绕过 60 秒复用窗口）
       const status = await probeImpl({ reason: 'auth-failure', useCache: false });
       if (status === 'valid') {
         // 探针通过：保留 valid（探针已写回），记录接口级差异说明
         await mutateApiToken(ctx, (cur) => {
+          if (disposed || cur?.payload?.token !== expectedToken) return undefined;
           if (cur === undefined || !cur.payload || !cur.payload.token) return undefined;
           return { ...cur, payload: { ...cur.payload, statusDetail: '接口返回 401 但探针通过' } };
         });
@@ -225,13 +253,15 @@ export function registerValidator(ctx, config, deps) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    for (const controller of controllers) controller.abort();
+    controllers.clear();
     if (timer !== null) {
       clearInterval(timer);
       timer = null;
     }
     if (offRecordUpdated) {
       try {
-        offRecordUpdated();
+        void runDetached(() => offRecordUpdated(), { operation: 'validator-unsubscribe', domain: 'auth' });
       } catch {
         // 清理失败忽略
       }
@@ -239,7 +269,7 @@ export function registerValidator(ctx, config, deps) {
     }
     if (offVolatileUpdated) {
       try {
-        offVolatileUpdated();
+        void runDetached(() => offVolatileUpdated(), { operation: 'validator-unsubscribe', domain: 'auth' });
       } catch {
         // 清理失败忽略
       }

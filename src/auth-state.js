@@ -4,6 +4,7 @@
  */
 
 import { readApiTokenRecord } from './credentials.js';
+import { safeGet, safeText } from './safe-text.js';
 
 /** 凭据失效的结构化错误码（工具结果中出现） */
 export const SIMPFUN_TOKEN_INVALID = 'SIMPFUN_TOKEN_INVALID';
@@ -24,17 +25,20 @@ export async function authState(ctx) {
       lastCheckedAt: null,
     };
   }
-  const payload = record && record.payload;
-  if (!payload || !payload.token) {
+  const payload = safeGet(record, 'payload');
+  const token = safeGet(payload, 'token');
+  if (!payload || !token) {
     return { state: 'absent', username: null, uid: null, statusDetail: null, lastCheckedAt: null };
   }
-  const state = typeof payload.status === 'string' ? payload.status : 'unknown';
+  const secrets = [token];
+  const text = key => typeof safeGet(payload, key) === 'string' ? safeText(safeGet(payload, key), { secrets }) : null;
+  const state = text('status') ?? 'unknown';
   return {
     state,
-    username: typeof payload.username === 'string' ? payload.username : null,
-    uid: payload.uid ?? null,
-    statusDetail: typeof payload.statusDetail === 'string' ? payload.statusDetail : null,
-    lastCheckedAt: typeof payload.lastCheckedAt === 'string' ? payload.lastCheckedAt : null,
+    username: text('username'),
+    uid: typeof safeGet(payload, 'uid') === 'number' ? safeGet(payload, 'uid') : text('uid'),
+    statusDetail: text('statusDetail'),
+    lastCheckedAt: text('lastCheckedAt'),
   };
 }
 

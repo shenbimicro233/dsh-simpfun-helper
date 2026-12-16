@@ -259,27 +259,47 @@ window.__ModuleLoader__.load({
     }
 
     /** 带超时的 fetch（防止请求悬挂导致界面永久锁定；默认 15s）。 */
-    async function fetchWithTimeout(url, options, timeoutMs) {
+    async function fetchJsonWithTimeout(url, options, timeoutMs) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs || 15000);
+      const signal = options && options.signal;
+      const abort = () => controller.abort();
+      if (signal) {
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', abort, { once: true });
+      }
+      const timer = setTimeout(abort, timeoutMs || 15000);
       try {
-        return await fetch(url, { ...(options || {}), signal: controller.signal });
+        const response = await fetch(url, { ...(options || {}), signal: controller.signal });
+        return { ok: response.ok, body: await response.json() };
       } finally {
         clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', abort);
       }
     }
 
-    /** 账号状态轮询（3s；网络抖动保留上次值）；snap/setSnap 供登录/登出乐观更新。 */
-    function useAccountStatus() {
-      const [snap, setSnap] = useState(null);
+    /** 账号状态轮询（3s；网络抖动保留上次值）；乐观更新使在途旧响应失效。 */
+    function useAccountStatus(onStatus) {
+      const [snap, updateSnap] = useState(null);
+      const revision = useRef(0);
+      const onStatusRef = useRef(onStatus);
+      onStatusRef.current = onStatus;
+      function setSnap(body) {
+        revision.current++;
+        if (typeof onStatusRef.current === 'function') onStatusRef.current(body);
+        updateSnap(body);
+      }
       useEffect(() => {
         let alive = true;
         let timer = null;
+        let controller;
         const tick = async () => {
+          const currentRevision = revision.current;
+          controller = new AbortController();
           try {
-            const res = await fetch(STATUS_URL, { headers: { accept: 'application/json' } });
-            const body = await res.json();
-            if (alive && body && body.ok) setSnap(body);
+            const { body } = await fetchJsonWithTimeout(STATUS_URL, {
+              headers: { accept: 'application/json' }, signal: controller.signal,
+            });
+            if (alive && currentRevision === revision.current && body && body.ok === true) setSnap(body);
           } catch {
             // 网络抖动：保留上次值
           }
@@ -288,6 +308,7 @@ window.__ModuleLoader__.load({
         tick();
         return () => {
           alive = false;
+          controller?.abort();
           if (timer) clearTimeout(timer);
         };
       }, []);
@@ -296,7 +317,6 @@ window.__ModuleLoader__.load({
 
     /** 账号卡：欢迎区 + 账号概览 + 状态行 + 页内登录表单（零弹窗）/登出按钮。 */
     function AccountCard({ t, op, setOp, overviewAccount, overviewStatus }) {
-      const { snap, setSnap } = useAccountStatus();
       const [msg, setMsg] = useState(null);
       const [confirmLogout, setConfirmLogout] = useState(false);
       const [formMode, setFormMode] = useState(false);
@@ -310,6 +330,42 @@ window.__ModuleLoader__.load({
       const noticeSeqRef = useRef(0);
       /** 用户已取消本次失效轮换的表单：抑制自动展开，直到登录态再次变化。 */
       const skipAutoFormRef = useRef(false);
+      const loginEpoch = useRef(0);
+      const accountAlive = useRef(true);
+      const loginController = useRef(null);
+      const previousStatus = useRef(null);
+      function invalidateLogin() {
+        loginEpoch.current++;
+        loginController.current?.abort();
+        loginController.current = null;
+      }
+      function beginLogin() {
+        invalidateLogin();
+        loginController.current = new AbortController();
+        return loginEpoch.current;
+      }
+      const { snap, setSnap } = useAccountStatus(status => {
+        const previous = previousStatus.current;
+        previousStatus.current = status;
+        const identity = value => value.state === 'absent' ? '' : JSON.stringify([value.uid ?? null, value.username ?? null]);
+        if ((previous && identity(previous) !== identity(status)) || (status.state === 'valid' && previous?.state !== 'valid')) {
+          invalidateLogin();
+          setOp(null);
+          setPasswd('');
+          setPromptMsg(null);
+          setNoticeLines([]);
+          noticeSeqRef.current = 0;
+        }
+      });
+      const activeLogin = epoch => accountAlive.current && epoch === loginEpoch.current;
+      useEffect(() => {
+        accountAlive.current = true;
+        return () => {
+          accountAlive.current = false;
+          invalidateLogin();
+          setOp(null);
+        };
+      }, []);
 
       useEffect(() => {
         if (!confirmLogout) return undefined;
@@ -346,11 +402,13 @@ window.__ModuleLoader__.load({
         if (!formMode) return undefined;
         let alive = true;
         let timer = null;
+        let controller;
         const tick = async () => {
+          const epoch = loginEpoch.current;
+          controller = new AbortController();
           try {
-            const res = await fetch(AUTH_STATE_URL, { cache: 'no-store' });
-            const body = await res.json();
-            if (alive && body) {
+            const { body } = await fetchJsonWithTimeout(AUTH_STATE_URL, { cache: 'no-store', signal: controller.signal });
+            if (alive && activeLogin(epoch) && body) {
               if (body.phase === 'prompt' && body.prompt && body.prompt.message) {
                 setPromptMsg(String(body.prompt.message));
               } else if (body.phase !== 'prompt') {
@@ -370,6 +428,7 @@ window.__ModuleLoader__.load({
         tick();
         return () => {
           alive = false;
+          controller?.abort();
           if (timer) clearTimeout(timer);
         };
       }, [formMode]);
@@ -390,11 +449,12 @@ window.__ModuleLoader__.load({
 
       async function startLogin() {
         if (anyBusy) return;
+        const epoch = beginLogin();
         setOp({ card: 'account', label: t('opLogin') });
         setMsg(null);
         try {
-          const res = await fetchWithTimeout(LOGIN_URL, { method: 'POST' });
-          const body = await res.json();
+          const { body } = await fetchJsonWithTimeout(LOGIN_URL, { method: 'POST', signal: loginController.current?.signal });
+          if (!activeLogin(epoch)) return;
           if (body && body.ok && body.already) {
             setMsg(t('alreadyLoggedIn'));
             return;
@@ -408,32 +468,35 @@ window.__ModuleLoader__.load({
             setMsg((body && body.error) || t('reqFailed'));
           }
         } catch {
-          setMsg(t('reqFailed'));
+          if (activeLogin(epoch)) setMsg(t('reqFailed'));
         } finally {
-          setOp(null);
+          if (activeLogin(epoch)) setOp(null);
         }
       }
 
       /** POST /api/simpfun.auth（JSON 体；凭据只在请求体走一次）。 */
-      async function postAuth(params) {
-        const res = await fetchWithTimeout(AUTH_SUBMIT_URL, {
+      async function postAuth(params, epoch) {
+        if (epoch !== undefined && !activeLogin(epoch)) return { ok: false, code: 'LOGIN_CANCELLED' };
+        const { body } = await fetchJsonWithTimeout(AUTH_SUBMIT_URL, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(params),
+          signal: loginController.current?.signal,
         });
-        return res.json();
+        return body;
       }
 
       /** 提交成功后最多 3s 内轮询：下一个挂起 prompt 是密码时自动补答一次。 */
-      async function chainSecretPrompt() {
+      async function chainSecretPrompt(epoch) {
         for (let i = 0; i < 6; i++) {
           await new Promise((resolve) => setTimeout(resolve, 500));
+          if (!activeLogin(epoch)) return;
           try {
-            const res = await fetch(AUTH_STATE_URL, { cache: 'no-store' });
-            const body = await res.json();
+            const { body } = await fetchJsonWithTimeout(AUTH_STATE_URL, { cache: 'no-store', signal: loginController.current?.signal });
+            if (!activeLogin(epoch)) return;
             if (!body) return;
             if (body.phase === 'prompt' && body.prompt && body.prompt.kind === 'secret') {
-              await postAuth({ action: 'submit', username, passwd });
+              await postAuth({ action: 'submit', username, passwd }, epoch);
               return;
             }
             if (body.phase !== 'prompt') return;
@@ -444,22 +507,26 @@ window.__ModuleLoader__.load({
       }
 
       /** 提交成功后轮询 status 直到 state=valid；出现新通知或 20s 超时则提前返回。 */
-      async function waitForValid() {
+      async function waitForValid(epoch) {
         const deadline = Date.now() + 20000;
         const noticeBaseline = noticeSeqRef.current;
         while (Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 500));
+          if (!activeLogin(epoch)) return 'cancelled';
           try {
+            const signal = loginController.current?.signal;
             const [statusRes, bridgeRes] = await Promise.all([
-              fetchWithTimeout(STATUS_URL, { headers: { accept: 'application/json' } }, 5000),
-              fetchWithTimeout(AUTH_STATE_URL, { cache: 'no-store' }, 5000).catch(() => null),
+              fetchJsonWithTimeout(STATUS_URL, { headers: { accept: 'application/json' }, signal }, 5000),
+              fetchJsonWithTimeout(AUTH_STATE_URL, { cache: 'no-store', signal }, 5000).catch(() => null),
             ]);
-            const status = statusRes ? await statusRes.json().catch(() => null) : null;
+            const status = statusRes && statusRes.body;
+            if (!activeLogin(epoch)) return 'cancelled';
             if (status && status.ok) {
               setSnap(status); // 乐观同步：state=valid 时视图即刻切换，不等 3s 轮询
               if (status.state === 'valid') return 'valid';
             }
-            const bridge = bridgeRes ? await bridgeRes.json().catch(() => null) : null;
+            const bridge = bridgeRes && bridgeRes.body;
+            if (!activeLogin(epoch)) return 'cancelled';
             if (bridge && Array.isArray(bridge.notices) && bridge.notices.length) {
               const latest = bridge.notices[bridge.notices.length - 1].seq;
               if (latest > noticeBaseline) return 'notified';
@@ -473,29 +540,34 @@ window.__ModuleLoader__.load({
 
       async function onLoginFormSubmit() {
         if (anyBusy) return;
+        const epoch = beginLogin();
         setOp({ card: 'account', label: t('opSubmit') });
         setMsg(null);
         try {
-          const body = await postAuth({ action: 'submit', username, passwd });
+          const body = await postAuth({ action: 'submit', username, passwd }, epoch);
+          if (!activeLogin(epoch)) return;
           if (body && body.ok) {
             setPasswd('');
             // 提交受理后流程还要落凭据+探针校验：保持覆盖层直到状态真正收口。
             setOp({ card: 'account', label: t('opWaiting') });
-            await chainSecretPrompt();
-            await waitForValid();
-          } else if (body && body.error === '当前没有待回答的输入') {
+            await chainSecretPrompt(epoch);
+            if (activeLogin(epoch)) await waitForValid(epoch);
+          } else if (body && (body.code === 'NO_PENDING_PROMPT' || (!body.code && body.error === '当前没有待回答的输入'))) {
             // 流已结束（如前次失败）：重新发起后补答一次。
-            const relaunch = await fetchWithTimeout(LOGIN_URL, { method: 'POST' })
-              .then((r) => r.json())
+            const relaunch = await fetchJsonWithTimeout(LOGIN_URL, { method: 'POST', signal: loginController.current?.signal })
+              .then((result) => result.body)
               .catch(() => null);
+            if (!activeLogin(epoch)) return;
             if (relaunch && (relaunch.ok || relaunch.code === 'ATTEMPT_IN_PROGRESS')) {
               await new Promise((resolve) => setTimeout(resolve, 600));
-              const retry = await postAuth({ action: 'submit', username, passwd });
+              if (!activeLogin(epoch)) return;
+              const retry = await postAuth({ action: 'submit', username, passwd }, epoch);
+              if (!activeLogin(epoch)) return;
               setPasswd('');
               if (retry && retry.ok) {
                 setOp({ card: 'account', label: t('opWaiting') });
-                await chainSecretPrompt();
-                await waitForValid();
+                await chainSecretPrompt(epoch);
+                if (activeLogin(epoch)) await waitForValid(epoch);
               }
             } else {
               setMsg((relaunch && relaunch.error) || t('reqFailed'));
@@ -504,14 +576,15 @@ window.__ModuleLoader__.load({
             setMsg((body && body.error) || t('reqFailed'));
           }
         } catch {
-          setMsg(t('reqFailed'));
+          if (activeLogin(epoch)) setMsg(t('reqFailed'));
         } finally {
-          setOp(null);
+          if (activeLogin(epoch)) setOp(null);
         }
       }
 
       async function onCancelLogin() {
         if (anyBusy) return;
+        const epoch = beginLogin();
         setOp({ card: 'account', label: t('opCancel') });
         // 用户主动取消：抑制自动轮换展开，直到登录态再次变化。
         skipAutoFormRef.current = true;
@@ -520,6 +593,7 @@ window.__ModuleLoader__.load({
         } catch {
           // 取消失败不阻塞退出表单
         }
+        if (!activeLogin(epoch)) return;
         setOp(null);
         setFormMode(false);
         setPasswd('');
@@ -536,12 +610,13 @@ window.__ModuleLoader__.load({
           return;
         }
         setConfirmLogout(false);
+        const epoch = beginLogin();
         setOp({ card: 'account', label: t('opLogout') });
         setMsg(null);
         try {
-          const res = await fetchWithTimeout(LOGOUT_URL, { method: 'POST' });
-          const body = await res.json().catch(() => null);
-          if (res.ok && body && body.ok) {
+          const { ok, body } = await fetchJsonWithTimeout(LOGOUT_URL, { method: 'POST', signal: loginController.current?.signal });
+          if (!activeLogin(epoch)) return;
+          if (ok && body && body.ok) {
             // 乐观更新：登出成功即刻回到未登录视图（不等下一轮 3s 轮询）。
             setSnap({ ok: true, state: 'absent', username: null, uid: null, statusDetail: null, lastCheckedAt: null });
             setMsg(t('logoutDone'));
@@ -549,9 +624,9 @@ window.__ModuleLoader__.load({
             setMsg((body && body.error) || t('reqFailed'));
           }
         } catch {
-          setMsg(t('reqFailed'));
+          if (activeLogin(epoch)) setMsg(t('reqFailed'));
         } finally {
-          setOp(null);
+          if (activeLogin(epoch)) setOp(null);
         }
       }
 
@@ -624,7 +699,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 免审批操作 id 目录（须与宿主 src/actions.js 与 src/sftp-gateway.js 同步，test/client.test.js 校验）。 */
-    const ACTION_GRANT_IDS = ['power', 'traffic_mode', 'set_main_port', 'rename_instance', 'backup_create', 'schedule_create', 'schedule_delete', 'cancel_task', 'reset_sftp_password'];
+    const ACTION_GRANT_IDS = ['power', 'traffic_mode', 'set_main_port', 'rename_instance', 'backup_create', 'schedule_create', 'schedule_delete', 'cancel_task', 'reset_sftp_password', 'fix_permission_and_charset'];
     const SFTP_GRANT_IDS = ['sftp:write', 'sftp:edit', 'sftp:mkdir', 'sftp:delete', 'sftp:rename', 'sftp:chmod'];
     const GRANT_CATALOG = [
       { key: 'gActionOps', ids: ACTION_GRANT_IDS },
@@ -641,6 +716,7 @@ window.__ModuleLoader__.load({
       schedule_delete: '删除计划任务',
       cancel_task: '取消运行中任务',
       reset_sftp_password: '重置 SFTP 密码',
+      fix_permission_and_charset: '权限和文件名修复',
       'sftp:write': '写远程文件',
       'sftp:edit': '编辑远程文件',
       'sftp:mkdir': '创建远程目录',
@@ -1248,7 +1324,11 @@ window.__ModuleLoader__.load({
             signal: controller.signal,
             cache: 'no-store',
           });
-          return await response.json();
+          const body = await response.json();
+          if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.ok !== 'boolean') {
+            return { ok: false, reason: 'network' };
+          }
+          return body;
         } catch {
           return { ok: false, reason: controller.signal.aborted ? 'cancelled' : 'network' };
         } finally {
@@ -1261,7 +1341,8 @@ window.__ModuleLoader__.load({
         locked.current = true;
         setBusy(true);
         const serial = ++sequence.current;
-        await Promise.all(['account', 'instances'].map(async kind => {
+        try {
+          await Promise.all(['account', 'instances'].map(async kind => {
           const result = await read(kind);
           if (serial !== sequence.current) return;
           if (result.reason === 'auth') {
@@ -1288,10 +1369,14 @@ window.__ModuleLoader__.load({
               ? result
               : { ...result, previous: old[kind]?.ok ? old[kind] : old[kind]?.previous },
           }));
-        }));
-        if (serial === sequence.current) {
-          locked.current = false;
-          setBusy(false);
+          }));
+        } catch {
+          if (serial === sequence.current) setData(old => ({ ...old, instances: { ok: false, reason: 'network', previous: old.instances?.ok ? old.instances : old.instances?.previous } }));
+        } finally {
+          if (serial === sequence.current) {
+            locked.current = false;
+            setBusy(false);
+          }
         }
       }
       useEffect(() => {

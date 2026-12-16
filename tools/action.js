@@ -5,7 +5,8 @@ import { ACTION_OPERATION_IDS, ACTION_REGISTRY } from '../src/actions.js';
 import { readVolatile } from '../src/config.js';
 import { resolveSimpfunPermissions, permissionSourceText } from '../src/permissions.js';
 import { persistOperationGrant } from '../src/permission-preferences.js';
-import { maskSecrets } from '../src/api-client.js';
+import { maskSecrets, safeText } from '../src/safe-text.js';
+import { failureFromError, failureFromApiResult, toToolError, runTool } from '../src/errors.js';
 import { authGuidance, authState } from '../src/auth-state.js';
 import { normalizeResult } from '../src/normalize.js';
 import { assertInstanceId, sanitizeApprovalText } from '../src/validate.js';
@@ -29,6 +30,7 @@ const FALLBACK_SUCCESS = {
   schedule_delete: '计划任务删除请求已提交',
   cancel_task: '任务取消请求已提交',
   reset_sftp_password: 'SFTP 密码已重置（新密码已生效）',
+  fix_permission_and_charset: '权限和文件名修复请求已提交',
 };
 
 /** 审批正文附加的关键参数串，形如 `action=stop`；键与值均经 sanitizeApprovalText 清洗。 */
@@ -36,7 +38,7 @@ function formatKeyParams(params) {
   const entries = Object.entries(params ?? {});
   if (entries.length === 0) return '无额外参数';
   return entries
-    .map(([key, value]) => `${sanitizeApprovalText(key, 60)}=${sanitizeApprovalText(typeof value === 'string' ? value : String(value), 100)}`)
+    .map(([key, value]) => `${safeText(key, { limit: 60, singleLine: true })}=${safeText(value, { limit: 100, singleLine: true })}`)
     .join('，');
 }
 
@@ -45,7 +47,7 @@ async function askApproval(ctx, spec, operation, instanceId, params, agent, sign
   // 展示用实例 id 限长（审批正文不接纳无限长注入面）。
   const shownId = sanitizeApprovalText(String(instanceId ?? ''), 32);
   const question = sanitizeApprovalText(
-    `${spec.summarize(instanceId, params)}（${formatKeyParams(params)}）`,
+    maskSecrets(`${spec.summarize(instanceId, params)}（${formatKeyParams(params)}）`),
     600,
   );
   const detail = `即将调用简幻欢 API 执行变更操作 ${operation}（${spec.label}），实例 ${shownId}。允许：仅本次执行；总是允许：本次执行且该操作今后免审批；拒绝：取消，不发送任何请求。本确认属于插件的持久授权层；DSH 会话审批策略决定本次能否询问。`;
@@ -106,7 +108,7 @@ function renderFailure(operation, instanceId, result, persistNote, permissionNot
 }
 
 /** 执行一次 simpfun_action 调用：注册表定位+校验 → 登录态预检 → 审批门 → 请求 → 渲染。 */
-export async function runSimpfunAction(ctx, config, deps, args, exec = {}) {
+export async function runSimpfunAction(ctx, config, deps, args, exec = {}, { throwFailures = false } = {}) {
   const operation = args?.operation;
   const params = args?.params;
   const spec = Object.prototype.hasOwnProperty.call(ACTION_REGISTRY, operation) ? ACTION_REGISTRY[operation] : undefined;
@@ -175,19 +177,17 @@ export async function runSimpfunAction(ctx, config, deps, args, exec = {}) {
   try {
     raw = await spec.request(deps, instanceId, params, exec?.signal);
   } catch (err) {
-    let detail;
-    try {
-      detail = err && typeof err.message === 'string' ? err.message : String(err);
-    } catch {
-      detail = '未知请求异常';
-    }
-    detail = maskSecrets(detail).slice(0, 500);
-    return `请求执行异常：${detail}\n${permissionNote}\n${audit}`;
+    const failure = failureFromError(err, { domain: 'action', code: 'SIMPFUN_ACTION_REQUEST_FAILED' });
+    const text = `请求执行异常：${failure.message}\n${failure.aborted || exec?.signal?.aborted ? '请求已取消，变更结果未知，请核对远端状态后再决定是否重试。\n' : ''}${permissionNote}\n${audit}`;
+    if (!throwFailures) return safeText(text, { limit: 2000 });
+    const error = toToolError(failure, { message: text, limit: 1000 });
+    if (failure.aborted || exec?.signal?.aborted) error.name = 'AbortError';
+    throw error;
   }
   const result = normalizeResult(raw);
   if (result.ok) {
     // 成功 msg 同样过脱敏（服务端文本一律不裸进模型上下文）。
-    const rawServerMsg = result.data && typeof result.data.msg === 'string' ? maskSecrets(result.data.msg.trim()) : '';
+    const rawServerMsg = result.data && typeof result.data.msg === 'string' ? safeText(result.data.msg.trim()) : '';
     // 英文成功回显 'success' 映射为中文。
     const serverMsg = rawServerMsg === 'success' ? '创建成功' : rawServerMsg;
     const lines = [serverMsg || FALLBACK_SUCCESS[operation] || '操作已完成'];
@@ -202,9 +202,14 @@ export async function runSimpfunAction(ctx, config, deps, args, exec = {}) {
     if (persistNote) lines.push(persistNote);
     lines.push(permissionNote);
     lines.push(audit);
-    return lines.join('\n');
+    return safeText(lines.join('\n'), { limit: 2000 });
   }
-  return renderFailure(operation, instanceId, result, persistNote, permissionNote);
+  const failure = failureFromApiResult(result);
+  const text = renderFailure(operation, instanceId, { ...result, msg: failure.message }, persistNote, permissionNote);
+  if (!throwFailures) return safeText(text + (failure.aborted ? '\n请求已取消，变更结果未知，请核对远端状态。' : ''), { limit: 2000 });
+  const error = toToolError(failure, { message: text + (failure.aborted ? '\n请求已取消，变更结果未知，请核对远端状态。' : ''), limit: 1000 });
+  if (failure.aborted) error.name = 'AbortError';
+  throw error;
 }
 
 /** simpfun_action 工具描述。 */
@@ -218,6 +223,7 @@ const TOOL_DESCRIPTION = [
   'schedule_create {command: up to 200 characters or <POWER_ON>/<POWER_OFF>/<RESTART>, time: YYYY-MM-DD HH:mm Beijing time (UTC+8), interval?: nonnegative repeat interval in seconds}. Omit interval to run once.',
   'schedule_delete {planId: integer from simpfun_schedule}. cancel_task {taskId: integer from simpfun_tasks}.',
   'reset_sftp_password {} takes no parameters. The SFTP tool uses the new password automatically without displaying it.',
+  'fix_permission_and_charset {} repairs existing file permission or garbled filename issues only. Do not run it proactively or preventively; no params are accepted.',
 ].join('\n');
 
 /** 注册 simpfun_action 工具。 */
@@ -242,7 +248,7 @@ export async function registerActionTools(ctx, config, deps) {
     },
     isConcurrencySafe: () => false,
     async execute(args, exec) {
-      return runSimpfunAction(ctx, config, deps, args, exec);
+      return runTool(() => runSimpfunAction(ctx, config, deps, args, exec, { throwFailures: true }), { signal: exec?.signal, limit: 1000 });
     },
   }));
 }

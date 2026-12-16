@@ -8,7 +8,10 @@ import { lstat, mkdir, open, rename, stat, unlink } from 'node:fs/promises';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { dirname } from 'node:path';
-import { maskSecrets } from './api-client.js';
+import { classifySftpError } from './errors.js';
+import { reportFailure } from './error-boundaries.js';
+import { maskCredentialText as maskCredentialTextSafe, maskSecrets, safeGet, safeText } from './safe-text.js';
+import { recordSftpEvent } from './diagnostics.js';
 
 /** 输出文本上限（字节字符数），超限截断并附提示。 */
 export const SFTP_OUTPUT_LIMIT = 4096;
@@ -84,7 +87,9 @@ export function raceAbort(promise, signal, onAbort) {
     const abort = () => {
       if (settled) return;
       settled = true;
-      if (onAbort) onAbort();
+      if (onAbort) {
+        try { Promise.resolve(onAbort()).catch(() => {}); } catch { /* 中止清理失败已终结。 */ }
+      }
       const err = new Error('SFTP 操作已取消（收到中止信号）');
       err.aborted = true;
       reject(err);
@@ -113,16 +118,7 @@ export function raceAbort(promise, signal, onAbort) {
  * maskSecrets 只覆盖常见形态（sftp:// URL、password 字段），此处直接按值擦除。
  */
 export function maskCredentialText(text, credential) {
-  let out = text;
-  const values = credential
-    ? [credential.password, credential.user_name, credential.ip, credential.port]
-    : [];
-  for (const value of values) {
-    if (typeof value === 'string' && value !== '') {
-      out = out.split(value).join('***');
-    }
-  }
-  return out;
+  return maskCredentialTextSafe(text, credential);
 }
 
 /** 有界脱敏文本（超过上限截断并附提示）。 */
@@ -158,18 +154,19 @@ function remoteType(info) {
   return file ? 'file' : 'directory';
 }
 
-const DISCONNECTED_CODES = new Set([
-  6, 7, 'ECONNRESET', 'ECONNABORTED', 'ECONNREFUSED', 'EPIPE', 'ENOTCONN', 'ETIMEDOUT',
-  'ERR_NOT_CONNECTED', 'ERR_STREAM_PREMATURE_CLOSE',
-]);
-const DISCONNECTED_MESSAGE = /ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ENOTCONN|ETIMEDOUT|disconnect|connection (?:closed|lost|reset|ended|dropped)|no (?:sftp )?connection|unexpected (?:close|end) event|no response from server|socket hang up|timed? ?out/i;
+/** 断连后可安全重试一次的只读操作（无副作用）。 */
+const RETRYABLE_OPERATIONS = new Set(['list', 'read', 'stat']);
 
-/** 标记连接中断，以及变更发出后无法确认的结果。 */
+/** 返回独立分类后的错误投影，不修改或保留原异常。 */
 export function operationError(cause, sent = false) {
-  const err = cause instanceof Error ? cause : new Error(String(cause));
-  if (DISCONNECTED_CODES.has(err.code) || DISCONNECTED_MESSAGE.test(err.message)) err.disconnected = true;
-  if (err.name === 'AbortError' || err.code === 'ABORT_ERR') err.aborted = true;
-  if (sent && (err.disconnected || err.aborted)) err.unknown = true;
+  const failure = classifySftpError(cause, sent);
+  const err = new Error(failure.message);
+  if (failure.upstreamCode !== undefined) err.code = failure.upstreamCode;
+  if (failure.aborted) err.aborted = true;
+  if (failure.unknown) err.unknown = true;
+  if (failure.disconnected) err.disconnected = true;
+  if (failure.refused) err.refused = true;
+  if (safeGet(cause, 'sizeMismatch') === true) err.sizeMismatch = true;
   return err;
 }
 
@@ -203,7 +200,7 @@ function octalMode(mode) {
 
 /** 有界错误摘要（完整脱敏在 runSftpOperation 出口统一做）。 */
 function shortErr(err) {
-  return String((err && err.message) || err).slice(0, 160);
+  return safeText(err, { limit: 160 });
 }
 
 function formatSize(size) {
@@ -219,7 +216,7 @@ function makeProgressReporter(onProgress, credential) {
   let lastEmit = 0;
   const safe = (line) => {
     try {
-      onProgress(maskSecrets(maskCredentialText(String(line ?? ''), credential)));
+      Promise.resolve(onProgress(maskSecrets(maskCredentialText(safeText(line, { limit: 8192 }), credential)))).catch(() => {});
     } catch {
       // 观察者失败不影响传输本身
     }
@@ -243,16 +240,21 @@ class CountTransform extends Transform {
   }
 
   _transform(chunk, _encoding, callback) {
-    this.sent += chunk.length;
-    if (typeof this.onTick === 'function') this.onTick(this.sent);
-    callback(null, chunk);
+    try {
+      this.sent += chunk.length;
+      if (typeof this.onTick === 'function') this.onTick(this.sent);
+      callback(null, chunk);
+    } catch (error) { callback(operationError(error)); }
   }
 }
 
 /** 将源读取错误传递给接收计数流的客户端。 */
-function countUpload(source, onTick) {
+function countUpload(source, onTick, credential) {
   const counter = new CountTransform(onTick);
-  source.once('error', error => counter.destroy(error));
+  source.on('error', error => {
+    try { counter.destroy(operationError(error)); } catch { /* 迟到源流错误已消费。 */ }
+  });
+  counter.on('error', error => noteSwallowedStreamError(error, 'upload-count', credential));
   return source.pipe(counter);
 }
 
@@ -364,137 +366,77 @@ function formatStat(remote, info) {
 }
 
 /** 读取远程文件内容（限流收集；超限返回改用 download 的建议文案）。 */
-async function readRemoteFile(client, remote, readMaxBytes, readMaxLines) {
-  const stream = await remoteStream(client, remote);
+async function readRemoteFile(client, remote, readMaxBytes, readMaxLines, credential) {
+  const guard = attachStreamErrorGuard(remoteStream(client, remote), 'read', credential);
+  let stream;
+  try { stream = await Promise.race([guard.opened, guard.failed]); }
+  catch (error) { guard.settle(); throw error; }
   const chunks = [];
   let total = 0;
   let oversize = false;
-  for await (const chunk of stream) {
-    const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += part.length;
-    if (total > readMaxBytes) {
-      oversize = true;
-      if (typeof stream.destroy === 'function') stream.destroy();
-      break;
+  const consume = (async () => {
+    for await (const chunk of stream) {
+      const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += part.length;
+      if (total > readMaxBytes) {
+        oversize = true;
+        if (typeof stream.destroy === 'function') stream.destroy();
+        break;
+      }
+      chunks.push(part);
     }
-    chunks.push(part);
-  }
-  if (oversize) {
-    return `远程文件 ${remote} 超过读取上限（>32KB）：请改用 download 操作保存到本地路径查看。`;
-  }
-  const content = Buffer.concat(chunks).toString('utf8');
-  // 行数统计：split 末尾若因行尾换行产生空段，不计入行数（200 行文本文件不应误判超限）。
-  let lineCount = content.split(/\r?\n/).length;
-  if (content.endsWith('\n')) lineCount -= 1;
-  if (lineCount > readMaxLines) {
-    return `远程文件 ${remote} 超过读取上限（当前 ${lineCount} 行，上限 ${readMaxLines} 行）：请改用 download 操作保存到本地路径查看。`;
-  }
-  return `远程文件 ${remote} 内容：\n${maskSecrets(content)}`;
+    if (oversize) {
+      return `远程文件 ${remote} 超过读取上限（>32KB）：请改用 download 操作保存到本地路径查看。`;
+    }
+    const content = Buffer.concat(chunks).toString('utf8');
+    // 行数统计：split 末尾若因行尾换行产生空段，不计入行数（200 行文本文件不应误判超限）。
+    let lineCount = content.split(/\r?\n/).length;
+    if (content.endsWith('\n')) lineCount -= 1;
+    if (lineCount > readMaxLines) {
+      return `远程文件 ${remote} 超过读取上限（当前 ${lineCount} 行，上限 ${readMaxLines} 行）：请改用 download 操作保存到本地路径查看。`;
+    }
+    return `远程文件 ${remote} 内容：\n${maskSecrets(content)}`;
+  })();
+  // race 两个输入都已挂处理器：流错误会同时进入 consume 与兜底，不会悬挂。
+  try { return await Promise.race([consume, guard.failed]); }
+  finally { guard.settle(); }
 }
 
 /** edit 读回上限（与 write 的 1MB 上限对齐：读回结果必须仍能走 write 写回）。 */
 const EDIT_READ_MAX_BYTES = 1048576;
 
 /** edit 用全文读回（无行数上限，字节数受 EDIT_READ_MAX_BYTES 约束）；超限返回改用 download 的建议。 */
-async function readRemoteTextForEdit(client, remote) {
-  const stream = await remoteStream(client, remote);
-  const chunks = [];
-  let total = 0;
-  for await (const chunk of stream) {
-    const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += part.length;
-    if (total > EDIT_READ_MAX_BYTES) {
-      if (typeof stream.destroy === 'function') stream.destroy();
-      return {
-        ok: false,
-        message: `远程文件 ${remote} 超过 edit 读回上限（>1MB）：请改用 download 下载到本地编辑后再 upload 回传。`,
-      };
+async function readRemoteTextForEdit(client, remote, credential) {
+  const guard = attachStreamErrorGuard(remoteStream(client, remote), 'edit-read', credential);
+  let stream;
+  try { stream = await Promise.race([guard.opened, guard.failed]); }
+  catch (error) { guard.settle(); throw error; }
+  const consume = (async () => {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of stream) {
+      const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += part.length;
+      if (total > EDIT_READ_MAX_BYTES) {
+        if (typeof stream.destroy === 'function') stream.destroy();
+        return {
+          ok: false,
+          message: `远程文件 ${remote} 超过 edit 读回上限（>1MB）：请改用 download 下载到本地编辑后再 upload 回传。`,
+        };
+      }
+      chunks.push(part);
     }
-    chunks.push(part);
-  }
-  return { ok: true, content: Buffer.concat(chunks).toString('utf8') };
+    return { ok: true, content: Buffer.concat(chunks).toString('utf8') };
+  })();
+  // race 两个输入都已挂处理器：流错误会同时进入 consume 与兜底，不会悬挂。
+  try { return await Promise.race([consume, guard.failed]); }
+  finally { guard.settle(); }
 }
 
 /** 非重叠出现次数（与替换语义一致；oldString 由网关保证非空字符串）。 */
 function countOccurrences(text, needle) {
   if (needle === '') return 0;
   return text.split(needle).length - 1;
-}
-
-/** 上传权限同步的权威 start.sh 候选：会话根对应实例 /home/container，首选 /start.sh，次选 /home/container/start.sh。 */
-export const START_SH_CANDIDATES = ['/start.sh', '/home/container/start.sh'];
-
-/** 底层 chown 包装：经连接后的原始 SFTP 句柄调用；句柄缺失抛错（调用方降级为「权限未同步」注记）。 */
-async function chownRemote(client, remote, uid, gid) {
-  const raw = client && client.sftp;
-  if (!raw || typeof raw.chown !== 'function') {
-    throw new Error('底层 SFTP 通道未提供 chown 能力');
-  }
-  await new Promise((resolve, reject) => {
-    raw.chown(remote, uid, gid, (err) => (err ? reject(err) : resolve()));
-  });
-}
-
-/** 上传前解析权威 start.sh 快照 {uid,gid,mode}；候选全缺失返回 null（绝不编造默认值）。 */
-export async function resolveStartShSnapshot(client) {
-  for (const candidate of START_SH_CANDIDATES) {
-    let info;
-    try {
-      info = await client.stat(candidate);
-    } catch (err) {
-      if (operationError(err).disconnected) throw err;
-      continue;
-    }
-    if (info && Number.isFinite(info.mode) && Number.isFinite(info.uid) && Number.isFinite(info.gid)) {
-      return { uid: info.uid, gid: info.gid, mode: info.mode & 0o7777 };
-    }
-  }
-  return null;
-}
-
-/** 上传后最小化权限同步（先快照后 put，只做差异项）；返回追加到上传成功文案后的同步结果行。 */
-async function syncUploadPermissions(client, remote, snapshot, signal, info) {
-  ensureNotAborted(signal);
-  if (!snapshot) {
-    return `未找到权威 start.sh（${START_SH_CANDIDATES.join('、')} 均不存在），权限未同步；未使用任何默认属主/权限。`;
-  }
-  try {
-    info ??= await raceAbort(client.stat(remote), signal);
-  } catch (err) {
-    if (operationError(err).disconnected || err.aborted) throw err;
-    return `权限未同步：上传后无法读取目标状态（${shortErr(err)}）；可手动用 stat/chmod 检查。`;
-  }
-  const currentMode = Number.isFinite(info && info.mode) ? (info.mode & 0o7777) : undefined;
-  const ownerKnown = Number.isFinite(info && info.uid) && Number.isFinite(info && info.gid);
-  // 属主不可读时无法证明已一致：按需尝试 chown（失败会被注记，不影响上传成功）。
-  const needChown = !ownerKnown || info.uid !== snapshot.uid || info.gid !== snapshot.gid;
-  const needChmod = currentMode !== undefined && currentMode !== snapshot.mode;
-  if (!needChown && !needChmod) {
-    return '权限已按 start.sh 校验一致，无需变更。';
-  }
-  const failures = [];
-  if (needChown) {
-    try {
-      await mutateRemote(signal, () => chownRemote(client, remote, snapshot.uid, snapshot.gid));
-    } catch (err) {
-      if (err.unknown || err.aborted) throw err;
-      failures.push(`chown 失败（${shortErr(err)}）`);
-    }
-  }
-  if (needChmod) {
-    try {
-      await mutateRemote(signal, () => client.chmod(remote, snapshot.mode));
-    } catch (err) {
-      if (err.unknown || err.aborted) throw err;
-      failures.push(`chmod 失败（${shortErr(err)}）`);
-    }
-  }
-  if (failures.length) {
-    return `权限未同步：${failures.join('；')}；可手动用 stat/chmod 检查。`;
-  }
-  const applied = [`mode ${octalMode(snapshot.mode)}`];
-  if (needChown) applied.push(`属主 ${snapshot.uid}:${snapshot.gid}`);
-  return `权限已按 start.sh 同步（${applied.join('，')}）。`;
 }
 
 /** 并行写入本地尾部；失败/取消时先在原句柄恢复远端长度，再交给调用方串行回退。 */
@@ -700,11 +642,11 @@ async function executeClientOperation(client, spec) {
     case 'list':
       return formatListing(remote, await client.list(remote), spec.listLimit ?? DEFAULT_LIST_LIMIT);
     case 'read':
-      return readRemoteFile(client, remote, spec.readMaxBytes ?? DEFAULT_READ_MAX_BYTES, spec.readMaxLines ?? DEFAULT_READ_MAX_LINES);
+      return readRemoteFile(client, remote, spec.readMaxBytes ?? DEFAULT_READ_MAX_BYTES, spec.readMaxLines ?? DEFAULT_READ_MAX_LINES, spec.credential);
     case 'stat':
       return formatStat(remote, await client.stat(remote));
     case 'edit': {
-      const read = await readRemoteTextForEdit(client, remote);
+      const read = await readRemoteTextForEdit(client, remote, spec.credential);
       if (!read.ok) throw new Error(read.message);
       const occurrences = countOccurrences(read.content, oldString);
       if (occurrences === 0) {
@@ -754,8 +696,6 @@ async function executeClientOperation(client, spec) {
       await mutateRemote(spec.signal, () => client.rename(remote, toRemote));
       return `已重命名 ${remote} → ${toRemote}。`;
     case 'upload': {
-      // 上传前快照权威 start.sh（若上传目标本身就是 start.sh，取到的正是其既有正确 mode）。
-      const snapshot = spec.snapshot === undefined ? await raceAbort(resolveStartShSnapshot(client), spec.signal) : spec.snapshot;
       const progress = makeProgressReporter(spec.onProgress, spec.credential);
       const localSize = await resolveLocalSize(spec.sizeBytes, local);
       ensureNotAborted(spec.signal);
@@ -785,8 +725,7 @@ async function executeClientOperation(client, spec) {
         ensureNotAborted(spec.signal);
         if (remoteInfo && Number.isFinite(remoteInfo.size) && localSize !== null) {
           if (remoteInfo.size === localSize) {
-            const syncNote = await syncUploadPermissions(client, remote, snapshot, spec.signal, remoteInfo);
-            return boundText(`远端 ${remote} 已存在等长文件（${formatSize(localSize)}），按续传语义跳过上传。\n${syncNote}`);
+            return boundText(`远端 ${remote} 已存在等长文件（${formatSize(localSize)}），按续传语义跳过上传；未修改权限。`);
           }
           if (remoteInfo.size < localSize) {
             const start = remoteInfo.size;
@@ -809,7 +748,7 @@ async function executeClientOperation(client, spec) {
               const counted = progress || spec.onBytes ? countUpload(source, sent => {
                 spec.onBytes?.(start + sent);
                 progress?.line(`上传 ${formatSize(start + sent)}/${formatSize(localSize)}${resumeNote}`);
-              }) : source;
+              }, spec.credential) : source;
               try {
                 await mutateRemote(spec.signal, () => client.append(counted, remote));
               } finally {
@@ -820,8 +759,7 @@ async function executeClientOperation(client, spec) {
             }
             if (progress) progress.line(`上传 ${formatSize(localSize)}/${formatSize(localSize)}${resumeNote}`, true);
             ensureNotAborted(spec.signal);
-            const syncNote = await syncUploadPermissions(client, remote, snapshot, spec.signal, verified);
-            return boundText(`已续传 ${local} → ${remote}（追加 ${formatSize(localSize - start)}）。${compatibilityNote}\n${syncNote}`);
+            return boundText(`已续传 ${local} → ${remote}（追加 ${formatSize(localSize - start)}）。${compatibilityNote}\n未修改权限。`);
           }
           throw new Error(`远端 ${remote} 大小 ${formatSize(remoteInfo.size)} 大于本地 ${formatSize(localSize)}：resume 续传必然拼接出错误内容，请改为覆盖上传（resume:false）。`);
         }
@@ -855,7 +793,7 @@ async function executeClientOperation(client, spec) {
           const counter = countUpload(source, sent => {
             spec.onBytes?.(sent);
             progress?.line(`上传 ${formatSize(sent)}/${formatSize(localSize)}`);
-          });
+          }, spec.credential);
           try {
             await mutateRemote(spec.signal, () => client.put(counter, remote));
           } finally {
@@ -871,8 +809,7 @@ async function executeClientOperation(client, spec) {
         }
       }
       ensureNotAborted(spec.signal);
-      const syncNote = await syncUploadPermissions(client, remote, snapshot, spec.signal, verified);
-      return `已上传 ${local} → ${remote}（约 ${Math.round((sizeMB ?? 0) * 10) / 10}MB）。${compatibilityNote}\n${syncNote}`;
+      return `已上传 ${local} → ${remote}（约 ${Math.round((sizeMB ?? 0) * 10) / 10}MB）。${compatibilityNote}\n未修改权限。`;
     }
     case 'download':
       return downloadToLocal(client, spec);
@@ -882,7 +819,7 @@ async function executeClientOperation(client, spec) {
 }
 
 /** 执行一次 SFTP 操作：连接 → 单操作 → 恒定关闭；失败结果已脱敏且有界（refused/aborted 标记由网关消费）。 */
-export async function runSftpOperation(spec) {
+async function runSftpOperationOnce(spec) {
   const clientFactory = spec.clientFactory ?? defaultClientFactory;
   let client;
   let connected = false;
@@ -895,20 +832,55 @@ export async function runSftpOperation(spec) {
     const text = ['list', 'read', 'stat'].includes(spec.operation) ? await raceAbort(work, spec.signal) : await work;
     return { ok: true, text };
   } catch (err) {
-    const aborted = Boolean(spec.signal?.aborted || err?.aborted);
-    if (aborted && !err?.unknown) {
-      return { ok: false, aborted: true, message: 'SFTP 操作已取消（收到中止信号），未完成。' };
-    }
-    const raw = String((err && err.message) || err);
+    const classified = classifySftpError(err);
+    const aborted = Boolean(spec.signal?.aborted || classified.aborted);
+    const raw = safeText(err, { limit: Number.MAX_SAFE_INTEGER });
     const detail = maskSecrets(maskCredentialText(raw, spec.credential)).slice(0, 600);
-    if (!connected && REFUSED_RE.test(raw)) {
-      return { ok: false, refused: true, message: `SFTP 连接被拒绝或认证失败：${detail}` };
-    }
-    if (err?.unknown) return { ok: false, unknown: true, aborted, message: `SFTP 操作结果未知，请先核对远端：${detail}` };
-    return { ok: false, message: `SFTP 操作失败：${detail}` };
+    const refused = !connected && REFUSED_RE.test(raw);
+    const unknown = classified.unknown;
+    const category = unknown ? 'unknown' : aborted ? 'aborted' : refused ? 'refused' : classified.category;
+    const failure = { ...classified, aborted, refused, category, code: `SIMPFUN_SFTP_${category === 'internal' ? 'FAILED' : category.toUpperCase()}`, message: detail };
+    const facts = { failure, disconnected: failure.disconnected, ...(aborted && { aborted }), ...(unknown && { unknown }), ...(refused && { refused }) };
+    if (unknown) return { ok: false, ...facts, message: `SFTP 操作结果未知，请先核对远端：${detail}` };
+    if (aborted) return { ok: false, ...facts, message: 'SFTP 操作已取消（收到中止信号），未完成。' };
+    if (refused) return { ok: false, ...facts, message: `SFTP 连接被拒绝或认证失败：${detail}` };
+    return { ok: false, ...facts, message: `SFTP 操作失败：${detail}` };
   } finally {
     await closeClient(client);
   }
+}
+
+/** 只读操作遇断连自动换新连接重试一次；结果写入诊断环形缓冲（消息已脱敏）。 */
+export async function runSftpOperation(spec) {
+  const startedAt = Date.now();
+  let result = await runSftpOperationOnce(spec);
+  let retried = false;
+  if (
+    result.disconnected === true && !result.ok && !result.aborted && !result.refused && !result.unknown
+    && RETRYABLE_OPERATIONS.has(spec.operation) && !spec.signal?.aborted && !spec.disableReadRetry
+  ) {
+    retried = true;
+    result = await runSftpOperationOnce(spec);
+    if (!result.ok && result.disconnected && !result.aborted && !result.refused && !result.unknown) {
+      result.message += '（已自动重试一次仍失败：多为实例 SFTP 服务瞬时断连，请稍后重试）';
+    }
+  }
+  try {
+    recordSftpEvent({
+      operation: retried ? `${spec.operation}（重试后）` : spec.operation,
+      instanceId: spec.instanceId,
+      outcome: result.ok ? 'ok' : result.unknown ? 'unknown' : result.aborted ? 'aborted' : result.refused ? 'refused' : 'failed',
+      durationMs: Date.now() - startedAt,
+      errorClass: result.ok ? null : result.aborted ? 'aborted' : result.refused ? 'refused' : result.disconnected ? 'disconnect' : 'other',
+      message: result.message ?? '',
+      code: result.failure?.code,
+      aborted: result.aborted === true, unknown: result.unknown === true,
+      disconnected: result.disconnected === true, refused: result.refused === true,
+    });
+  } catch {
+    // 诊断失败不影响操作结果
+  }
+  return result;
 }
 
 /** 打开远端流，兼容通过 get 提供流的客户端。 */
@@ -916,6 +888,59 @@ function remoteStream(client, remote, start = 0) {
   const options = start > 0 ? { start } : undefined;
   if (typeof client.createReadStream === 'function') return client.createReadStream(remote, options);
   return client.get(remote, undefined, options && { readStreamOptions: options });
+}
+
+/** 迟到/无消费方的流错误：脱敏记一条日志后吞掉，绝不成为进程级事件。 */
+function noteSwallowedStreamError(err, where, credential) {
+  try {
+    const detail = maskSecrets(maskCredentialText(safeText(err, { limit: Number.MAX_SAFE_INTEGER }), credential)).slice(0, 200);
+    const failure = { ...classifySftpError(err), message: `迟到流错误已兜底：${detail}` };
+    recordSftpEvent({
+      ...failure,
+      operation: where,
+      outcome: 'failed',
+      errorClass: failure.disconnected ? 'disconnect' : 'other',
+      durationMs: null,
+      message: `迟到流错误已兜底：${detail}`,
+    });
+    reportFailure(failure, { operation: where });
+  } catch {
+    // 诊断失败不影响调用
+  }
+}
+
+/**
+ * 给将要打开的裸流挂常驻 error 兜底：操作期首个错误经 failed 上抛为操作失败，
+ * settle() 后到达的迟到错误记录后吞掉；监听者不移除（流随连接关闭回收）。
+ */
+function attachStreamErrorGuard(opening, where, credential) {
+  const guard = { settled: false };
+  let fail;
+  guard.failed = new Promise((_, reject) => { fail = reject; });
+  // 防悬挂：拒绝始终视为已处理，真正的消费方自行 await guard.failed。
+  guard.failed.catch(() => {});
+  const handle = (err) => {
+    if (guard.settled) {
+      noteSwallowedStreamError(err, where, credential);
+      return;
+    }
+    try { fail(operationError(err)); }
+    catch { fail(new Error('SFTP 流发生异常')); }
+  };
+  const attach = (stream) => {
+    try {
+      if (stream && typeof stream.on === 'function') stream.on('error', handle);
+    } catch (err) { handle(err); }
+  };
+  if (opening && typeof opening.on === 'function') {
+    guard.opened = opening;
+    attach(opening);
+  } else {
+    guard.opened = Promise.resolve(opening);
+    guard.opened.then(attach, handle).catch(handle);
+  }
+  guard.settle = () => { guard.settled = true; };
+  return guard;
 }
 
 function checkTempFile(info, expected) {
@@ -978,15 +1003,16 @@ async function downloadToLocal(client, spec) {
     spec.onBytes?.(total);
     progress?.line(`下载 ${formatSize(total)}/${formatSize(size)}`);
   };
+  let streamGuard = null;
   try {
     ensureNotAborted(signal);
     if (start) count(start);
     else if (info.size) await file.truncate(0);
     if (start < size) {
       ensureNotAborted(signal);
-      const opening = Promise.resolve(remoteStream(client, remote, start));
-      const source = await raceAbort(opening, signal, () => {
-        void opening.then(stream => stream?.destroy?.()).catch(() => {});
+      streamGuard = attachStreamErrorGuard(remoteStream(client, remote, start), 'download', spec.credential);
+      const source = await raceAbort(Promise.race([streamGuard.opened, streamGuard.failed]), signal, () => {
+        void Promise.resolve(streamGuard.opened).then(stream => stream?.destroy?.()).catch(() => {});
       });
       const counter = new Transform({
         transform(chunk, _encoding, callback) {
@@ -994,7 +1020,7 @@ async function downloadToLocal(client, spec) {
           callback(null, chunk);
         },
       });
-      await pipeline(source, counter, file.createWriteStream({ start }), { signal });
+      await Promise.race([pipeline(source, counter, file.createWriteStream({ start }), { signal }), streamGuard.failed]);
     }
     await file.close();
     await recheck();
@@ -1016,5 +1042,8 @@ async function downloadToLocal(client, spec) {
       } catch { /* 已被替换或清理 */ }
     }
     throw err;
+  } finally {
+    // 操作结果已定：迟到错误不再影响本次调用，交由兜底记录吞掉。
+    streamGuard?.settle();
   }
 }

@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { authGuidance, authState } from './auth-state.js';
 import { readSftpRecord, sftpKey, writeSftpRecord } from './credentials.js';
 import { normalizeResult } from './normalize.js';
-import { maskSecrets } from './api-client.js';
+import { maskSecrets, safeGet, safeText } from './safe-text.js';
+import { classifySftpError, toToolError } from './errors.js';
 import { maskCredentialText, runSftpOperation } from './sftp-client.js';
 import { TRANSFER_DEFAULTS } from './transfer-settings.js';
 import { runSftpBatch } from './sftp-batch.js';
@@ -241,19 +242,19 @@ function summarizeApproval(operation, instanceId, check) {
     return renderBatchQuestion({ preview: check.batch, instanceId, concurrency: check.concurrency, resume: check.resume });
   }
   const parts = [sanitizeApprovalText(`${spec.label}：实例 ${instanceId}`, 160)];
-  parts.push(`远程路径 ${sanitizeApprovalText(check.remote, 200)}`);
-  if (operation === 'rename') parts.push(`新路径 ${sanitizeApprovalText(check.toRemote, 200)}`);
+  parts.push(`远程路径 ${sanitizeApprovalText(maskSecrets(check.remote), 200)}`);
+  if (operation === 'rename') parts.push(`新路径 ${sanitizeApprovalText(maskSecrets(check.toRemote), 200)}`);
   if (operation === 'chmod') parts.push(`新权限 ${sanitizeApprovalText(`0o${check.mode.toString(8)}`, 16)}`);
   if (operation === 'edit') {
     // edit 审批摘要：old/new 摘录 + 替换策略，让用户看清实际改动。
-    const oldExcerpt = check.oldString.split(/\r?\n/, 1)[0] ?? '';
-    const newExcerpt = (check.newString || '').split(/\r?\n/, 1)[0] ?? '';
+    const oldExcerpt = maskSecrets(check.oldString).split(/\r?\n/, 1)[0] ?? '';
+    const newExcerpt = maskSecrets((check.newString || '')).split(/\r?\n/, 1)[0] ?? '';
     const strategy = check.replaceAll ? '全部替换' : '仅唯一匹配时替换';
     parts.push(`替换「${sanitizeApprovalText(oldExcerpt, 80)}」（共 ${check.oldString.length} 字符）→「${sanitizeApprovalText(newExcerpt, 80)}」（共 ${check.newString.length} 字符），${strategy}`);
   }
   if (check.content !== undefined) {
     // write 审批内容摘要：首行预览 + SHA-256 前 12 位，让用户看清实际写入什么。
-    const firstLine = check.content.split(/\r?\n/, 1)[0] ?? '';
+    const firstLine = maskSecrets(check.content).split(/\r?\n/, 1)[0] ?? '';
     const hash = createHash('sha256').update(check.content, 'utf8').digest('hex').slice(0, 12);
     parts.push(`内容摘要「${sanitizeApprovalText(firstLine, 80)}」/ SHA-256 ${hash} / 共 ${check.content.length} 字符`);
   }
@@ -321,7 +322,7 @@ async function validateOperationArgs(operation, args) {
   const hasRemote = args.remotePath !== undefined && args.remotePath !== null;
   const remote = hasRemote ? normalizeRemotePath(args.remotePath) : undefined;
   if (hasRemote && remote === null) {
-    return { ok: false, message: `远程路径非法（含 ".." 段、空字节或通配符 *?）：${sanitizeApprovalText(String(args.remotePath), 200)}` };
+    return { ok: false, message: `远程路径非法（含 ".." 段、空字节或通配符 *?）：${sanitizeApprovalText(maskSecrets(String(args.remotePath)), 200)}` };
   }
   const needRemote = () => ({ ok: false, message: `${OPERATIONS[operation].label} 需要参数 remotePath（远程路径）` });
   switch (operation) {
@@ -357,7 +358,7 @@ async function validateOperationArgs(operation, args) {
       if (remote === undefined) return needRemote();
       const rawMode = args.mode;
       if (typeof rawMode !== 'string' || !/^0?[0-7]{3,4}$/.test(rawMode)) {
-        return { ok: false, message: `chmod 需要参数 mode（3–4 位八进制字符串，如 0755）：收到 ${sanitizeApprovalText(String(rawMode), 24)}` };
+        return { ok: false, message: `chmod 需要参数 mode（3–4 位八进制字符串，如 0755）：收到 ${sanitizeApprovalText(maskSecrets(String(rawMode)), 24)}` };
       }
       return { ok: true, remote, mode: parseInt(rawMode, 8) };
     }
@@ -367,7 +368,7 @@ async function validateOperationArgs(operation, args) {
         return { ok: false, message: 'rename 需要参数 toPath（新路径）' };
       }
       const toRemote = normalizeRemotePath(args.toPath);
-      if (toRemote === null) return { ok: false, message: `rename 的新路径非法（含 ".." 段、空字节或通配符 *?）：${sanitizeApprovalText(String(args.toPath), 200)}` };
+      if (toRemote === null) return { ok: false, message: `rename 的新路径非法（含 ".." 段、空字节或通配符 *?）：${sanitizeApprovalText(maskSecrets(String(args.toPath)), 200)}` };
       return { ok: true, remote, toRemote };
     }
     case 'write': {
@@ -385,7 +386,7 @@ async function validateOperationArgs(operation, args) {
       let toRemote;
       if (args.toPath !== undefined && args.toPath !== null) {
         toRemote = normalizeRemotePath(args.toPath);
-        if (toRemote === null) return { ok: false, message: `archive 的 toPath 非法（含 ".." 段、空字节或通配符 *?）：${sanitizeApprovalText(String(args.toPath), 200)}` };
+        if (toRemote === null) return { ok: false, message: `archive 的 toPath 非法（含 ".." 段、空字节或通配符 *?）：${sanitizeApprovalText(maskSecrets(String(args.toPath)), 200)}` };
       } else {
         toRemote = remote.replace(/\/+$/, '') + '.zip';
       }
@@ -396,7 +397,7 @@ async function validateOperationArgs(operation, args) {
       let toRemote;
       if (args.toPath !== undefined && args.toPath !== null) {
         toRemote = normalizeRemotePath(args.toPath);
-        if (toRemote === null) return { ok: false, message: `unarchive 的 toPath 非法（含 ".." 段、空字节或通配符 *?）：${sanitizeApprovalText(String(args.toPath), 200)}` };
+        if (toRemote === null) return { ok: false, message: `unarchive 的 toPath 非法（含 ".." 段、空字节或通配符 *?）：${sanitizeApprovalText(maskSecrets(String(args.toPath)), 200)}` };
       } else {
         const base = remote.split('/').filter((seg) => seg !== '').pop() ?? 'archive';
         const baseNoExt = base.replace(/\.(zip|tar|gz|tgz|tar\.gz)$/i, '') || 'unpacked';
@@ -434,16 +435,22 @@ export async function executeSftpWork(ctx, config, deps, prepared, signal, hooks
   try {
     unlock = await acquireInstanceLock(instanceId, operation === 'delete', signal);
     if (!check.batch) {
-      if (pool.activeCount() >= pool.getMax()) hooks.onProgress?.('等待并发槽位…');
+      if (pool.activeCount() >= pool.getMax()) await hooks.onProgress?.('等待并发槽位…');
       await pool.acquire(signal);
       held = true;
     }
     return await executeLocked(ctx, config, deps, prepared, signal, hooks);
   } catch (err) {
-    if (err?.aborted || signal?.aborted) {
-      return { ok: false, aborted: true, text: `SFTP 操作已取消。${unstartedSummary(check)}` };
+    const classified = classifySftpError(err);
+    const failure = { ...classified, message: maskCredentialText(classified.message, prepared.credential) };
+    const facts = { unknown: failure.unknown, disconnected: failure.disconnected, refused: failure.refused, aborted: failure.aborted || signal?.aborted === true };
+    if (facts.unknown) {
+      return { ok: false, ...facts, failure, text: 'SFTP 操作结果未知，请核对已执行的项目和远端状态。' };
     }
-    return { ok: false, text: 'SFTP 操作执行异常，请核对已执行的项目。' };
+    if (facts.aborted) {
+      return { ok: false, ...facts, failure, text: `SFTP 操作已取消。${unstartedSummary(check)}` };
+    }
+    return { ok: false, ...facts, failure, text: 'SFTP 操作执行异常，请核对已执行的项目。' };
   } finally {
     if (held) pool.release();
     unlock?.();
@@ -454,13 +461,13 @@ async function executeLocked(ctx, config, deps, prepared, signal, hooks) {
   const { operation, instanceId, check, credential, permissionNote, persistNote, audit, clientFactory, pool } = prepared;
   const { onProgress, onItem } = hooks;
   const uploadTuning = check.uploadTuning ?? {};
-  const runWith = cred => check.batch
-    ? runSftpBatch({ ...check, credential: cred, signal, clientFactory, pool, onProgress, onItem, ...uploadTuning })
-    : runSftpOperation({ ...check, operation, credential: cred, signal, clientFactory, onProgress });
+  const runWith = (cred, disableReadRetry = false) => check.batch
+    ? runSftpBatch({ ...check, instanceId, credential: cred, signal, clientFactory, pool, onProgress, onItem, ...uploadTuning })
+    : runSftpOperation({ ...check, operation, instanceId, credential: cred, signal, clientFactory, onProgress, disableReadRetry });
   let usedCredential = credential;
   let result = await runWith(credential);
   if (result?.refused && !signal?.aborted) {
-    if (onProgress) onProgress('连接被拒，正在刷新凭据并重试…');
+    if (onProgress) await onProgress('连接被拒，正在刷新凭据并重试…');
     try {
       await ctx.credentials.deleteRecord(sftpKey(instanceId));
     } catch {
@@ -476,10 +483,10 @@ async function executeLocked(ctx, config, deps, prepared, signal, hooks) {
       if (persistNote) lines.push(persistNote);
       lines.push(`${permissionNote}；执行结果：失败（凭据刷新失败）。`);
       lines.push(audit);
-      return { ok: false, text: lines.join('\n') };
+      return { ...result, ok: false, text: lines.join('\n') };
     }
     usedCredential = refreshed;
-    result = await runWith(refreshed);
+    result = await runWith(refreshed, true);
     if (result && result.refused) {
       const lines = [
         '连接被拒绝：已强制刷新凭据并重试一次仍失败。可能是实例未开机、端口未放行或平台已轮换凭据，请稍后重试或到简幻欢官方面板确认。',
@@ -488,7 +495,7 @@ async function executeLocked(ctx, config, deps, prepared, signal, hooks) {
       if (persistNote) lines.push(persistNote);
       lines.push(`${permissionNote}；执行结果：失败（重试后仍被拒绝）。`);
       lines.push(audit);
-      return { ok: false, text: lines.join('\n') };
+      return { ...result, ok: false, text: lines.join('\n') };
     }
   }
   const body = result.text || result.message || 'SFTP 操作失败。';
@@ -496,12 +503,12 @@ async function executeLocked(ctx, config, deps, prepared, signal, hooks) {
   if (persistNote) lines.push(persistNote);
   lines.push(result.items ? `${permissionNote}。` : `${permissionNote}；执行结果：${result.ok ? '成功' : '失败'}。`);
   lines.push(audit);
-  return { ok: result.ok === true, aborted: result.aborted === true, text: lines.join('\n') };
+  return { ...result, ok: result.ok === true, aborted: result.aborted === true, text: lines.join('\n') };
 }
 
 /** 渲染凭据获取失败（403 任务队列透传 msg 并建议稍后重试）。 */
 export function renderSftpCredentialFailure(credential) {
-  const head = `SFTP 连接未建立：凭据获取失败（${credential.msg || '服务端未给出说明'}）。`;
+  const head = `SFTP 连接未建立：凭据获取失败（${safeText(safeGet(credential, 'msg'), { fallback: '服务端未给出说明' })}）。`;
   const lines = [head];
   const isQueue = (credential.kind === 'business' || credential.kind === 'http')
     && (credential.status === 403 || credential.code === 403 || String(credential.msg || '').includes('任务队列'));
@@ -542,7 +549,7 @@ function resolveLocalRoots(cfg) {
  * 执行一次 simpfun_sftp 调用：先校验请求，再按当前 DSH 会话权限选择直通或受限路径。
  * 下载在授权和本地可写范围验证完成前不创建目录、不连接 SFTP。
  */
-export async function executeSftp(ctx, config, deps, args, exec = {}) {
+export async function executeSftp(ctx, config, deps, args, exec = {}, options = {}) {
   const operation = args && args.operation;
   const instanceId = assertInstanceId(args ? args.instanceId : undefined);
   if (!instanceId) {
@@ -632,7 +639,7 @@ export async function executeSftp(ctx, config, deps, args, exec = {}) {
         await file.validateLocalWrite();
       }
     } catch (error) {
-      return `${error?.message || '下载目标权限复核失败'} 下载未执行。`;
+      return `${safeText(error, { fallback: '下载目标权限复核失败' })} 下载未执行。`;
     }
   }
   const permissionNote = fullAccess
@@ -653,6 +660,7 @@ export async function executeSftp(ctx, config, deps, args, exec = {}) {
   if (!credential.ok) {
     const lines = [renderSftpCredentialFailure(credential)];
     lines.push(`${permissionNote}；执行结果：未执行（凭据获取失败）。`);
+    if (options.throwOnFailure) throw toToolError(lines.join('\n'));
     return lines.join('\n');
   }
 
@@ -694,5 +702,10 @@ export async function executeSftp(ctx, config, deps, args, exec = {}) {
     }
   }
   const workResult = await executeSftpWork(ctx, config, deps, prepared, exec && exec.signal);
+  if (options.throwOnFailure && !workResult.ok) {
+    const error = toToolError(degradeNote + workResult.text, { limit: 16384 });
+    if (workResult.aborted && !workResult.unknown) error.name = 'AbortError';
+    throw error;
+  }
   return degradeNote + workResult.text;
 }

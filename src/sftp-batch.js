@@ -1,10 +1,12 @@
 /** 在已授权的清单内复用连接，按输入顺序保存各项结果。 */
 import { posix } from 'node:path';
-import { maskSecrets } from './api-client.js';
+import { maskSecrets, safeText } from './safe-text.js';
+import { classifySftpError } from './errors.js';
 import { formatBytes } from './read-format.js';
+import { recordSftpEvent } from './diagnostics.js';
 import {
   buildConnectOptions, closeClient, defaultClientFactory, maskCredentialText, operationError, raceAbort,
-  REFUSED_RE, resolveStartShSnapshot, runClientOperation, statDownloadSize,
+  REFUSED_RE, runClientOperation, statDownloadSize,
 } from './sftp-client.js';
 import { checkNewSources, itemLine, renderBatchOutcome, verifyPlannedSources } from './sftp-transfer.js';
 
@@ -96,7 +98,7 @@ async function connectWorkers(spec, clients) {
 export async function runSftpBatch(spec) {
   const { batch, signal, credential, pool, resume, onItem, onProgress } = spec;
   const { operation, files, maxBytes, directories } = batch;
-  const safe = text => maskSecrets(maskCredentialText(String(text ?? ''), credential));
+  const safe = text => maskSecrets(maskCredentialText(safeText(text, { limit: Number.MAX_SAFE_INTEGER, fallback: '' }), credential));
   const startedAt = Date.now();
   spec.metrics = { open: 0, peak: 0 };
   const clients = [];
@@ -111,14 +113,34 @@ export async function runSftpBatch(spec) {
   let inFlightBytes = 0;
   let totalBytes = batch.totalBytes;
   let remaining = maxBytes;
-  let snapshot;
   let last = 0;
+  const facts = { aborted: false, unknown: false, disconnected: false, refused: false };
+  let lastFailure;
+  const pendingObservers = new Set();
+  function remember(error) {
+    const failure = classifySftpError(error);
+    for (const key of Object.keys(facts)) facts[key] ||= failure[key];
+    lastFailure = { ...failure, message: safe(failure.message) };
+    return failure;
+  }
+  function emit(callback, text) {
+    if (typeof callback !== 'function') return;
+    const failed = error => {
+      remember(error);
+      message ||= `SFTP 任务输出失败：${safe(error).slice(0, 200)}`;
+    };
+    try {
+      let pending;
+      pending = Promise.resolve(callback(safe(text))).catch(failed).finally(() => pendingObservers.delete(pending));
+      pendingObservers.add(pending);
+    } catch (error) { failed(error); }
+  }
   const stopped = () => Boolean(message || signal?.aborted);
   function progress(force = false) {
     if (!onProgress || (!force && Date.now() - last < 500)) return;
     last = Date.now();
     const size = operation === 'delete' ? '' : ` · ${formatBytes(bytes + inFlightBytes)}/${formatBytes(totalBytes)}`;
-    onProgress(`已完成 ${done}/${files.length} 项${size}`);
+    emit(onProgress, `已完成 ${done}/${files.length} 项${size}`);
   }
   function consumeBytes(delta) {
     if (remaining === undefined) return;
@@ -131,7 +153,6 @@ export async function runSftpBatch(spec) {
   async function preflight() {
     if (operation === 'upload') {
       await checkUploadRoots(clients[0], directories, signal);
-      if (!stopped()) snapshot = await raceAbort(resolveStartShSnapshot(clients[0]), signal);
       if (!stopped()) unconfirmed = await checkNewSources(batch, signal);
     }
     if (operation !== 'download') return;
@@ -142,10 +163,11 @@ export async function runSftpBatch(spec) {
         totalBytes += item.bytes;
         if (totalBytes > maxBytes) message = `远程文件总大小 ${formatBytes(totalBytes)} 超过受限传输配额（${formatBytes(maxBytes)}）：未写入本地文件。`;
       } catch (err) {
+        const failure = remember(err);
         item.status = signal?.aborted ? 'aborted' : 'failed';
-        item.note = safe(err?.message).slice(0, 200);
-        onItem?.(safe(itemLine(item)));
-        if (err?.disconnected) {
+        item.note = safe(err).slice(0, 200);
+        emit(onItem, itemLine(item));
+        if (failure.disconnected) {
           disconnected.add(client);
           return false;
         }
@@ -177,14 +199,14 @@ export async function runSftpBatch(spec) {
       if (stopped()) return;
       const validateLocalWrite = async () => {
         try { await file.validateLocalWrite(); }
-        catch (err) { message = safe(err.message); throw err; }
+        catch (err) { message = safe(err); throw err; }
       };
       const result = await runClientOperation(client, {
         operation, remote: file.remote, local: file.abs ?? file.local, credential, signal, resume,
-        sizeBytes: file.bytes, sizeMB: file.bytes / 1048576, snapshot,
+        sizeBytes: file.bytes, sizeMB: file.bytes / 1048576,
         uploadWriteConcurrency: spec.uploadWriteConcurrency, uploadChunkSizeBytes: spec.uploadChunkSizeBytes,
         remoteSize: item.bytes, maxBytes, consumeBytes, validateLocalWrite,
-        onProgress: files.length === 1 ? onProgress : undefined,
+        onProgress: files.length === 1 ? line => emit(onProgress, line) : undefined,
         onBytes: onProgress && files.length > 1 ? onBytes : undefined,
       });
       item.status = 'done';
@@ -192,38 +214,64 @@ export async function runSftpBatch(spec) {
       bytes += item.bytes ?? 0;
       done++;
     } catch (err) {
-      item.status = err?.unknown ? 'unknown' : signal?.aborted || err?.aborted ? 'aborted' : 'failed';
-      item.note = item.status === 'aborted' ? '已取消（收到中止信号）' : safe(err?.message || err).slice(0, 200);
-      if (err?.disconnected) return false;
+      const failure = remember(err);
+      item.status = failure.unknown ? 'unknown' : signal?.aborted || failure.aborted ? 'aborted' : 'failed';
+      item.note = item.status === 'aborted' ? '已取消（收到中止信号）' : safe(err).slice(0, 200);
+      if (failure.disconnected) {
+        disconnected.add(client);
+        return false;
+      }
     } finally {
       inFlightBytes -= currentBytes;
-      if (item.status !== 'not-started') onItem?.(safe(itemLine(item)));
+      if (item.status !== 'not-started') emit(onItem, itemLine(item));
       progress();
     }
   }
   try {
-    const errors = await connectWorkers(spec, clients);
+    const errors = await connectWorkers({ ...spec, onProgress: line => emit(onProgress, line) }, clients);
+    for (const error of errors) remember(error);
     if (!clients.length && !signal?.aborted) {
-      if (errors.some(err => REFUSED_RE.test(err?.message))) return { ok: false, refused: true };
-      message = `SFTP 连接失败：${safe(errors[0]?.message).slice(0, 200)}`;
+      facts.refused = errors.some(err => REFUSED_RE.test(safeText(err, { limit: 4000 })));
+      message = `SFTP 连接${facts.refused ? '被拒绝或认证失败' : '失败'}：${safe(errors[0]).slice(0, 200)}`;
     }
-    if (!stopped()) await preflight();
+    if (clients.length && !stopped()) await preflight();
     await distribute(clients.filter(client => !disconnected.has(client)), files, stopped, execute);
     if (!stopped() && items.some(item => item.status === 'not-started')) message = '没有可用的 SFTP 连接，剩余项目未开始。';
   } catch (err) {
-    if (!signal?.aborted) message = safe(err?.message || err).slice(0, 300);
+    remember(err);
+    if (!signal?.aborted) message = safe(err).slice(0, 300);
   } finally {
     await Promise.all(clients.map(async client => {
       try { await closeClient(client); } finally { spec.metrics.open--; pool.release(); }
     }));
     progress(true);
   }
-  const aborted = signal?.aborted === true;
+  while (pendingObservers.size) await Promise.all([...pendingObservers]);
+  const aborted = signal?.aborted === true || facts.aborted;
+  facts.aborted = aborted;
+  facts.unknown ||= items.some(item => item.status === 'unknown');
+  const ok = done === items.length && !aborted && !message;
+  const category = facts.unknown ? 'unknown' : aborted ? 'aborted' : facts.refused ? 'refused' : facts.disconnected ? 'disconnected' : 'internal';
+  const failure = ok ? undefined : { ...lastFailure, ...facts, code: `SIMPFUN_SFTP_${category === 'internal' ? 'FAILED' : category.toUpperCase()}`, domain: 'sftp', category, message: safe(message || lastFailure?.message || 'SFTP 批次未全部完成。') };
   const text = renderBatchOutcome({ items, preview: batch, aborted, changedSources, unconfirmed, message });
   const elapsedMs = Date.now() - startedAt;
   const metrics = { connectionLimit: spec.transferLimit ?? spec.concurrency, peakConnections: spec.metrics.peak, elapsedMs,
     filesPerSecond: elapsedMs > 0 ? done * 1000 / elapsedMs : null };
   const summary = String.fromCharCode(10) + '连接上限 ' + metrics.connectionLimit + ' · 实测峰值 ' + metrics.peakConnections
     + ' · 含排队耗时 ' + elapsedMs + ' ms' + (metrics.filesPerSecond === null ? '' : ' · 成功文件/秒 ' + metrics.filesPerSecond.toFixed(2));
-  return { ok: done === items.length && !aborted, items, aborted, metrics, text: safe(text + summary) };
+  try {
+    recordSftpEvent({
+      operation,
+      instanceId: spec.instanceId,
+      outcome: facts.unknown ? 'unknown' : aborted ? 'aborted' : ok ? 'ok' : facts.refused ? 'refused' : 'failed',
+      durationMs: elapsedMs,
+      errorClass: facts.disconnected ? 'disconnect' : facts.refused ? 'refused' : aborted ? 'aborted' : ok ? null : 'other',
+      message: message || lastFailure?.message || '',
+      code: failure?.code,
+      ...facts,
+    });
+  } catch {
+    // 诊断失败不影响批次结果
+  }
+  return { ok, items, ...facts, refused: !clients.length && facts.refused, failure, metrics, text: safe(text + summary) };
 }

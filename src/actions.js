@@ -1,5 +1,5 @@
 /**
- * 变更类操作注册表（simpfun_action 的九个操作）。
+ * 变更类操作注册表（simpfun_action 的十个操作）。
  */
 import { deleteSftpRecords } from './credentials.js';
 
@@ -282,6 +282,25 @@ export const ACTION_REGISTRY = {
       return deleted.length > 0
         ? `已清除 ${deleted.length} 条 SFTP 连接缓存记录，下次 SFTP 操作将自动获取新密码。新密码原文不回显：需要手动连接时可用插件的 SFTP 工具或到简幻欢官方面板查看。`
         : '没有需要清除的 SFTP 连接缓存记录；下次 SFTP 操作将自动获取新密码。需要手动连接时可到简幻欢官方面板查看新密码。';
+    },
+  },
+
+  fix_permission_and_charset: {
+    id: 'fix_permission_and_charset',
+    label: '权限和文件名修复',
+    validate(raw) {
+      if (raw === undefined) return null;
+      if (!isPlainObject(raw)) return 'fix_permission_and_charset 操作的 params 必须是对象或省略';
+      if (Object.keys(raw).length > 0) return 'fix_permission_and_charset 操作不接受额外参数（params 可省略或传空对象）';
+      return null;
+    },
+    summarize(instanceId) {
+      return `对实例 ${instanceId} 执行权限和文件名修复；仅当已出现文件权限或文件名乱码问题时执行。`;
+    },
+    request(deps, instanceId, _params, signal) {
+      return deps.api.request('POST', `/api/ins/${instanceId}/toolbox`, withSignal({
+        form: { action: 'fix_permission_and_charset' },
+      }, signal));
     },
   },
 };

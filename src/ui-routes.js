@@ -8,7 +8,8 @@
 import { authState } from './auth-state.js';
 import { API_TOKEN_KEY, deleteApiToken, deleteSftpRecords } from './credentials.js';
 import { normalizeResult } from './normalize.js';
-import { maskSecrets } from './api-client.js';
+import { maskSecrets, safeGet, safeText } from './safe-text.js';
+import { reportFailure, runDetached } from './error-boundaries.js';
 import { createOverviewService, projectAccount, projectInstances } from './overview.js';
 
 /** 端点路径（/api 前缀带前导斜杠）。 */
@@ -45,27 +46,42 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
   let attemptInFlight = false;
   /** 当前 attempt 的启动时刻（双击防抖与残留判定用）。 */
   let attemptStartedAt = 0;
+  let generation = 0;
+  let retryTimer = null;
+  let disposed = false;
+  const current = epoch => !disposed && epoch === generation;
+  ctx.effect?.(() => () => {
+    disposed = true;
+    return cancelActiveAttempt();
+  });
 
   /** 诊断日志（前缀约定；只含状态与原因，不含凭据）。 */
   function log(text) {
-    console.error('[simpfun-agent] ' + text);
+    reportFailure(text, { operation: 'ui-login', domain: 'auth' });
+  }
+
+  function notify(message) {
+    return runDetached(() => bridge.interaction.notify({ message }), { operation: 'login-notify', domain: 'auth' });
+  }
+
+  function invalidateAttempt() {
+    generation++;
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    attemptInFlight = false;
+  }
+
+  function cancelServices() {
+    return Promise.all([
+      runDetached(() => bridge.cancel(), { operation: 'login-cancel', domain: 'auth' }),
+      runDetached(() => ctx.authorization?.cancel?.(API_TOKEN_KEY), { operation: 'authorization-cancel', domain: 'auth' }),
+    ]);
   }
 
   /** 撤回残留登录尝试（reject 桥内挂起 prompt + 授权服务 cancel 兜底）；失败忽略，不阻塞新登录。 */
   function cancelActiveAttempt() {
-    try {
-      const r = bridge.cancel();
-      if (r && typeof r.catch === 'function') r.catch(() => {});
-    } catch {
-      // 桥无挂起/取消失败：忽略
-    }
-    try {
-      if (ctx.authorization && typeof ctx.authorization.cancel === 'function') {
-        ctx.authorization.cancel(API_TOKEN_KEY);
-      }
-    } catch {
-      // 服务撤回失败：忽略（seam 侧 signal/declined 仍会收场）
-    }
+    invalidateAttempt();
+    return cancelServices();
   }
 
   /** GET status：登录态摘要（永不含 token）。 */
@@ -87,7 +103,9 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
    * 残留尝试先撤回再启动——"点登录"是明确的重启意图，登录入口永不卡死。
    */
   async function handleLogin() {
+    const requestEpoch = generation;
     const state = await authState(ctx);
+    if (!current(requestEpoch)) return { ok: false, code: 'LOGIN_CANCELLED', error: '登录请求已取消。' };
     if (state.state === 'valid') {
       return { ok: true, already: true };
     }
@@ -101,58 +119,65 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
     const hadResidue = attemptInFlight
       || (typeof bridge.isActive === 'function' && bridge.isActive());
     if (hadResidue) {
-      cancelActiveAttempt();
+      const cancellation = cancelActiveAttempt();
+      const cancellationEpoch = generation;
+      await cancellation;
       // 留出旧尝试落定（prompt reject → attempt settled → 槽位释放）的微任务时间。
       await new Promise((resolve) => { setTimeout(resolve, 120); });
+      if (!current(cancellationEpoch)) return { ok: false, code: 'LOGIN_CANCELLED', error: '登录请求已取消。' };
     }
+    const epoch = ++generation;
     attemptInFlight = true;
     attemptStartedAt = Date.now();
     try {
       bridge.ensureRegistered();
       // begin 的成败经表单轮询与 status 轮询可见；此处不等待、不回传细节。
-      startBeginAttempt(0);
+      startBeginAttempt(0, epoch);
       return { ok: true };
     } catch (err) {
       attemptInFlight = false;
-      try {
-        bridge.interaction.notify({ message: '登录服务暂不可用，请稍后重试' });
-      } catch {
-        // 通知失败忽略
-      }
-      log('登录入口异常：' + (err && err.message !== undefined ? String(err.message) : String(err)));
+      await notify('登录服务暂不可用，请稍后重试');
+      log('登录入口异常：' + safeText(err));
       return { ok: false, error: '登录服务暂不可用，请稍后重试。' };
     }
   }
 
   /** 启动一次 begin（fire-and-forget）：ALREADY_IN_FLIGHT 撤回后自动重试一次；其他失败写进桥通知。 */
-  function startBeginAttempt(retry) {
-    Promise.resolve(
-      ctx.authorization.begin({
+  function startBeginAttempt(retry, epoch) {
+    return runDetached(async () => {
+      if (!current(epoch)) return;
+      await ctx.authorization.begin({
         key: API_TOKEN_KEY,
         method: 'password',
         interaction: bridge.interaction,
-      }),
-    ).catch((err) => {
-      const msg = err && err.message !== undefined ? String(err.message) : String(err);
-      if (retry < 1 && /ALREADY_IN_FLIGHT/i.test(msg)) {
-        cancelActiveAttempt();
-        setTimeout(() => { startBeginAttempt(retry + 1); }, 250);
-        return;
-      }
-      try {
-        bridge.interaction.notify({ message: '登录流程启动失败，请重试；若持续出现请重启 DSH' });
-      } catch {
-        // 通知失败忽略
-      }
-      log('登录尝试启动失败：' + msg);
-    }).finally(() => {
-      attemptInFlight = false;
+      });
+    }, {
+      operation: 'login-begin', domain: 'auth',
+      async onError(err) {
+        if (!current(epoch)) return;
+        const msg = safeText(err);
+        if (retry < 1 && (safeGet(err, 'code') === 'ALREADY_IN_FLIGHT' || /ALREADY_IN_FLIGHT/i.test(msg))) {
+          await cancelServices();
+          if (!current(epoch)) return;
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if (current(epoch)) void startBeginAttempt(retry + 1, epoch);
+          }, 250);
+          retryTimer.unref?.();
+          return;
+        }
+        await notify('登录流程启动失败，请重试；若持续出现请重启 DSH');
+        log('登录尝试启动失败：' + msg);
+      },
+      onFinally() {
+        if (current(epoch) && !retryTimer) attemptInFlight = false;
+      },
     });
   }
 
   /** POST logout：撤回在途登录尝试后删除凭据记录与 SFTP 缓存记录。 */
   async function handleLogout() {
-    cancelActiveAttempt();
+    await cancelActiveAttempt();
     await deleteApiToken(ctx);
     await deleteSftpRecords(ctx);
     return { ok: true };
@@ -161,17 +186,8 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
   /** POST auth：登录表单提交/取消（JSON 体 → 桥内核）。 */
   async function handleAuth(body) {
     if (body && body.action === 'cancel') {
-      const result = await bridge.cancel();
-      // 兜底撤回在途 attempt（挂起 prompt 已由 bridge.cancel reject；
-      // 服务侧 cancel 保证非 prompt 阶段的尝试也能收场）。
-      try {
-        if (ctx.authorization && typeof ctx.authorization.cancel === 'function') {
-          ctx.authorization.cancel(API_TOKEN_KEY);
-        }
-      } catch {
-        // 尽力而为
-      }
-      return result;
+      await cancelActiveAttempt();
+      return { ok: true, cancelled: true };
     }
     return bridge.submit({ username: body && body.username, passwd: body && body.passwd });
   }

@@ -6,6 +6,7 @@
  */
 
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { runTool } from '../src/errors.js';
 import {
   DEFAULT_DOCS_ONLINE_INDEX_URL,
   fetchOnlineIndex,
@@ -71,6 +72,7 @@ export function docsSearchTool(deps) {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args, exec) {
+      return runTool(async () => {
       const signal = exec?.signal;
       const index = await fetchOnlineIndex(resolveWeb(), readConfig(), {
         now: deps?.now,
@@ -82,6 +84,7 @@ export function docsSearchTool(deps) {
         max: SEARCH_LIMIT_MAX,
       });
       return renderOnlineSearch(args, index, searchResult);
+      }, { signal: exec?.signal });
     },
   });
 }

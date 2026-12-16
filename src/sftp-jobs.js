@@ -3,7 +3,7 @@
  * （cancel → AbortController），终态映射为 JobOutcome；服务缺失或 start 被拒返回降级标记。
  */
 
-import { maskSecrets } from './api-client.js';
+import { safeGet, safeText } from './safe-text.js';
 import { TRANSFER_RESULT_LINE_LIMIT } from './sftp-transfer.js';
 import { SFTP_OUTPUT_LIMIT } from './sftp-client.js';
 
@@ -28,38 +28,68 @@ export function probeJobs(ctx) {
 
 /** 脱敏并截断到指定字符数（超出附省略号）。 */
 function bounded(text, limit) {
-  const value = maskSecrets(String(text ?? ''));
+  const value = safeText(text, { limit: limit + 1 });
   return value.length <= limit ? value : `${value.slice(0, limit)}…`;
 }
 
-/** job 句柄包装：updateProgress/append 吞掉 registry 侧异常（任务可能已被移除）。 */
+/** job 句柄包装：观察接口失败会在执行体结束后进入任务失败终态。 */
 function createJobBridge(job) {
   let lineCount = 0;
-  const updateProgress = (line) => {
-    if (!job || typeof job.updateProgress !== 'function') return;
+  let firstError;
+  let failed = false;
+  const pending = new Set();
+  const observe = (callback, value) => {
+    if (typeof callback !== 'function') return;
     try {
-      job.updateProgress(String(line ?? ''));
-    } catch {
-      // 任务已从 registry 移除：丢弃本次写入
+      let tracked;
+      tracked = Promise.resolve(callback(value)).then(undefined, error => {
+        if (!failed) firstError = error;
+        failed = true;
+      }).finally(() => pending.delete(tracked));
+      pending.add(tracked);
+    } catch (error) {
+      if (!failed) firstError = error;
+      failed = true;
     }
+  };
+  const updateProgress = (line) => {
+    const callback = safeGet(job, 'updateProgress');
+    if (typeof callback !== 'function') return;
+    observe(callback.bind(job), bounded(line, BACKGROUND_OUTPUT_LIMIT_BYTES));
   };
   const append = (text) => {
-    if (!job || typeof job.append !== 'function') return;
+    const callback = safeGet(job, 'append');
+    if (typeof callback !== 'function') return;
     if (lineCount >= BACKGROUND_APPEND_LINE_LIMIT) return;
     lineCount += 1;
-    try {
-      job.append(bounded(text, BACKGROUND_APPEND_LINE_BYTES));
-    } catch {
-      // 任务已从 registry 移除：丢弃本次写入
-    }
+    observe(callback.bind(job), bounded(text, BACKGROUND_APPEND_LINE_BYTES));
   };
-  return { updateProgress, append, lineCount: () => lineCount };
+  async function settle() {
+    while (pending.size) await Promise.all([...pending]);
+    if (failed) throw firstError;
+  }
+  return { updateProgress, append, observe, settle, lineCount: () => lineCount };
 }
 
 /** killed 终态的 detail 文案（取消原因脱敏有界）。 */
 function killedDetail(reason) {
-  const clean = maskSecrets(String(reason ?? '')).slice(0, 200);
+  const clean = safeText(reason, { limit: 200 });
   return clean ? `已取消：${clean}` : '已取消';
+}
+
+/** unknown 独立于取消，逐项结果也可提供这一事实。 */
+function hasUnknown(result) {
+  if (safeGet(result, 'unknown') === true) return true;
+  const items = safeGet(result, 'items');
+  try {
+    return Array.isArray(items) && items.some(item => safeGet(item, 'status') === 'unknown');
+  } catch { return false; }
+}
+
+/** 将未知提醒放在摘要前端，避免长 partial 截断后丢失核对要求。 */
+function partialResult(result, error, unknown) {
+  const text = bounded(safeGet(result, 'text') ?? safeGet(result, 'message') ?? error ?? '', BACKGROUND_OUTPUT_LIMIT_BYTES);
+  return bounded(`${unknown ? '部分变更结果未知，请核对远端。\n' : ''}${text}`, BACKGROUND_OUTPUT_LIMIT_BYTES);
 }
 
 /**
@@ -89,38 +119,51 @@ function startBackgroundJob(jobs, prepared, exec, kind, onProgress) {
     const bridge = createJobBridge(job);
     const routeProgress = (line) => {
       bridge.updateProgress(line);
-      if (typeof onProgress === 'function') {
-        try {
-          onProgress(line);
-        } catch {
-          // 外部观察者失败不影响任务本身
-        }
-      }
+      bridge.observe(onProgress, bounded(line, BACKGROUND_OUTPUT_LIMIT_BYTES));
     };
     const done = (async () => {
+      let result;
       try {
-        const result = await execute({
+        result = await execute({
           signal: controller.signal,
           job: bridge,
           updateProgress: routeProgress,
           append: bridge.append,
         });
-        if (controller.signal.aborted || result?.aborted) {
-          const partial = result && typeof result === 'object' ? (result.text ?? result.message ?? '') : '';
-          return { status: 'killed', detail: killedDetail(cancelReason), result: bounded(partial, BACKGROUND_OUTPUT_LIMIT_BYTES) };
+        await bridge.settle();
+        const resultAborted = safeGet(result, 'aborted') === true;
+        const resultUnknown = hasUnknown(result);
+        if (controller.signal.aborted || resultAborted) {
+          const detail = killedDetail(cancelReason);
+          return {
+            status: 'killed',
+            detail: resultUnknown ? `${detail}；部分变更结果未知，请核对远端。` : detail,
+            result: partialResult(result, undefined, resultUnknown),
+          };
         }
-        if (result && typeof result === 'object' && result.ok === false) {
-          const message = bounded(result.message ?? result.text, BACKGROUND_OUTPUT_LIMIT_BYTES);
+        if (safeGet(result, 'ok') === false) {
+          const message = bounded(safeGet(result, 'text') ?? safeGet(result, 'message'), BACKGROUND_OUTPUT_LIMIT_BYTES);
           return { status: 'failed', detail: message, result: message };
         }
-        const text = result && typeof result === 'object' ? (result.text ?? result.message ?? '') : String(result ?? '');
+        const text = safeGet(result, 'text') ?? safeGet(result, 'message') ?? result;
         return { status: 'completed', detail: '完成', result: bounded(text, BACKGROUND_OUTPUT_LIMIT_BYTES) };
       } catch (err) {
-        if (controller.signal.aborted) {
-          return { status: 'killed', detail: killedDetail(cancelReason), result: '' };
+        try { await bridge.settle(); } catch { /* 观察接口失败已经由当前终态处理。 */ }
+        const unknown = hasUnknown(result) || hasUnknown(err);
+        if (controller.signal.aborted || safeGet(result, 'aborted') === true || safeGet(err, 'aborted') === true) {
+          const detail = killedDetail(cancelReason);
+          return {
+            status: 'killed',
+            detail: unknown ? `${detail}；部分变更结果未知，请核对远端。` : detail,
+            result: partialResult(result, err, unknown),
+          };
         }
-        const message = bounded((err && err.message) || err, BACKGROUND_OUTPUT_LIMIT_BYTES);
-        return { status: 'failed', detail: message, result: message };
+        const message = bounded(err, BACKGROUND_OUTPUT_LIMIT_BYTES);
+        return {
+          status: 'failed',
+          detail: bounded(`${unknown ? '部分变更结果未知，请核对远端。' : ''}${message}`, BACKGROUND_OUTPUT_LIMIT_BYTES),
+          result: partialResult(result, err, unknown),
+        };
       }
     })();
     return {

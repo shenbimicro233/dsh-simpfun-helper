@@ -5,6 +5,7 @@
 
 import { executeSftp, isConcurrencySafeSftp, SFTP_OPERATION_IDS } from '../src/sftp-gateway.js';
 import { SFTP_MAX_ITEMS } from '../src/sftp-transfer.js';
+import { runTool } from '../src/errors.js';
 
 /** 工具名（cordis/dsh 展示用）。 */
 const TOOL_NAME = 'simpfun_sftp';
@@ -17,10 +18,10 @@ export async function registerSftpTools(ctx, config, deps) {
     description: [
       'Manage SimpFun instance files over in-process SFTP. The instance determines the host. No subprocess or custom host.',
       'For upload, download or delete, combine all targets with the same instance, operation, and authorization scope in one items array. Even a single target requires items. Never mix in top-level paths. Avoid duplicate or overlapping targets.',
-      'upload accepts files and recursive directories together, preserving relative paths. It can overwrite files and syncs owner and mode from /start.sh or /home/container/start.sh in that order. If missing, it reports skipped sync without guessing defaults.',
+      'upload accepts files and recursive directories together, preserving relative paths. It can overwrite files but does not change owner or mode. If permissions or garbled filenames are already a problem, run simpfun_action fix_permission_and_charset.',
       'download takes individual files only. delete permanently removes exact regular files or empty directories only. No recursion, links, root or home directory deletion.',
       'Batches share sftpMaxConcurrentTransfers slots (default 2) and may queue. Deletes run exclusively per instance. Items can finish out of order or partially succeed without rollback. Check unknown results remotely before retrying. Avoid concurrent transfers to the same path.',
-      'With resume, uploads append missing bytes, skip equal sizes but sync permissions, and reject larger remote files. Downloads continue .simpsftp.part, finalize equal sizes, restart oversized parts and keep partial data on failure. Byte offsets do not verify matching prefixes.',
+      'With resume, uploads append missing bytes, skip equal sizes without changing permissions, and reject larger remote files. Downloads continue .simpsftp.part, finalize equal sizes, restart oversized parts and keep partial data on failure. Byte offsets do not verify matching prefixes.',
       'Other operations use remotePath without items. list, read (32 KiB, 200 lines) and stat need no approval. write overwrites text, edit replaces literals, mkdir creates directories, rename moves paths and chmod changes mode. archive and unarchive are unsupported.',
       'Ordinary Full access (danger-full-access + never, excluding auto) bypasses plugin grants, roots, prompts and transfer quotas. Input, login, credentials and file/server checks still apply. Other sessions follow DSH policy. never cannot prompt.',
       'Restricted transfers and multi-item deletes require one approval per batch before job creation. Persistent sftp:<operation> grants can cover other changes, without storing paths. Transfers enforce sftpBatchMaxFiles and sftpBatchMaxMB across the batch.',
@@ -65,7 +66,7 @@ export async function registerSftpTools(ctx, config, deps) {
     },
     isConcurrencySafe: (args) => isConcurrencySafeSftp(args),
     async execute(args, exec) {
-      return runSimpfunSftp(ctx, config, deps, args, exec);
+      return runTool(() => executeSftp(ctx, config, deps, args, exec, { throwOnFailure: true }), { signal: exec?.signal, limit: 16384 });
     },
   }));
 }

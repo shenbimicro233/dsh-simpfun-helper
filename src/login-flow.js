@@ -4,8 +4,11 @@
  * 失败 notify 人话后抛同文案错误；username/passwd/token 不进日志/notify/错误消息。
  */
 
+import { AuthorizationDeclinedError } from '@deepseek-ai/dsh-authorization';
 import { readVolatile } from './config.js';
 import { createApiClient } from './api-client.js';
+import { runDetached } from './error-boundaries.js';
+import { throwIfAborted } from './errors.js';
 import { normalizeResult } from './normalize.js';
 import { API_TOKEN_KEY } from './credentials.js';
 
@@ -41,84 +44,97 @@ export function registerLogin(ctx, config, deps) {
     methods: [{ id: 'password', label: '账号密码' }],
     /** 账号密码登录运行体。 */
     async run(session) {
-      // volatile 合规：每次 run 开始读取超时快照，不跨 run 复用旧值。
-      const timeoutMs = readRunTimeoutMs(config);
-      const username = await session.prompt({
-        kind: 'text',
-        message: '请输入简幻欢账号（用户名）',
-        placeholder: '用户名',
-      });
-      const passwd = await session.prompt({
-        kind: 'secret',
-        message: '请输入简幻欢密码',
-        placeholder: '密码',
-      });
+      let failureMessage = '登录未完成，请重试';
+      try {
+        // volatile 合规：每次 run 开始读取超时快照，不跨 run 复用旧值。
+        const timeoutMs = readRunTimeoutMs(config);
+        const username = await session.prompt({
+          kind: 'text',
+          message: '请输入简幻欢账号（用户名）',
+          placeholder: '用户名',
+        });
+        throwIfAborted(session.signal);
+        const passwd = await session.prompt({
+          kind: 'secret',
+          message: '请输入简幻欢密码',
+          placeholder: '密码',
+        });
+        throwIfAborted(session.signal);
 
-      // 独立客户端（无 getToken）：登录绝不携带已存 token。
-      const loginClient = createApiClient({ timeoutMs, fetchImpl });
-      const loginRes = await loginClient.postForm(
-        '/api/auth/login',
-        { username, passwd },
-        { signal: session.signal },
-      );
+        // 独立客户端（无 getToken）：登录绝不携带已存 token。
+        const loginClient = createApiClient({ timeoutMs, fetchImpl });
+        const loginRes = await loginClient.postForm(
+          '/api/auth/login',
+          { username, passwd },
+          { signal: session.signal },
+        );
 
-      const token = loginRes.ok && loginRes.data && typeof loginRes.data.token === 'string'
-        ? loginRes.data.token
-        : null;
-      if (!token) {
-        if (session.signal && session.signal.aborted) {
-          // 撤回：直接抛错，seam 按 signal.aborted 归结为 cancelled，不发误导性文案。
-          throw new Error(MSG_ABORTED);
+        const token = loginRes.ok && loginRes.data && typeof loginRes.data.token === 'string'
+          ? loginRes.data.token
+          : null;
+        if (!token) {
+          if (session.signal && session.signal.aborted) {
+            // 撤回：直接抛错，seam 按 signal.aborted 归结为 cancelled，不发误导性文案。
+            throw new Error(MSG_ABORTED);
+          }
+          const message = loginRes.ok ? MSG_SERVICE_UNAVAILABLE : loginFailMessage(loginRes);
+          failureMessage = message;
+          await runDetached(() => session.notify({ message }), { operation: 'login-notify', domain: 'auth', secrets: [username, passwd] });
+          throw new Error(message);
         }
-        const message = loginRes.ok ? MSG_SERVICE_UNAVAILABLE : loginFailMessage(loginRes);
-        session.notify({ message });
-        throw new Error(message);
+
+        // 探针：携带新 token 确认有效并补齐 uid/username。
+        const probeClient = createApiClient({ timeoutMs, getToken: async () => token, fetchImpl });
+        // 探针先过 normalizeResult 再读 info，与 account/validator 探针口径一致。
+        const probeRes = normalizeResult(await probeClient.get('/api/auth/info', { signal: session.signal }));
+
+        let uid = null;
+        let accountName = username;
+        let status = 'valid';
+        let statusDetail = null;
+        let lastCheckedAt = null;
+        const info = probeRes.ok && probeRes.data && typeof probeRes.data.info === 'object' && probeRes.data.info !== null
+          ? probeRes.data.info
+          : null;
+        if (info) {
+          uid = info.id ?? null;
+          if (typeof info.username === 'string' && info.username) {
+            accountName = info.username;
+          }
+          lastCheckedAt = new Date().toISOString();
+        } else {
+          if (session.signal && session.signal.aborted) {
+            throw new Error(MSG_ABORTED);
+          }
+          // 登录已成功：token 照常保存，探针失败只降级为 unknown。
+          status = 'unknown';
+          statusDetail = probeRes.ok
+            ? '登录成功，但账号信息返回异常，已保存登录凭据'
+            : '登录成功，但校验账号信息未通过（类型 ' + probeRes.kind
+              + (probeRes.status ? '，HTTP ' + probeRes.status : '') + '），已保存登录凭据';
+        }
+
+        throwIfAborted(session.signal);
+        await session.commit({
+          kind: 'grant',
+          payload: {
+            token,
+            uid,
+            username: accountName,
+            storedAt: new Date().toISOString(),
+            lastCheckedAt,
+            status,
+            statusDetail,
+          },
+        });
+        if (!session.signal?.aborted) await runDetached(() => session.notify({ message: '登录成功' }), { operation: 'login-notify', domain: 'auth', secrets: [username, passwd, token] });
+      } catch (error) {
+        let declined = false;
+        try { declined = error instanceof AuthorizationDeclinedError; } catch { /* 无法读取类型。 */ }
+        if (declined) throw new AuthorizationDeclinedError('已取消登录');
+        if (session.signal?.aborted) throw new Error(MSG_ABORTED);
+        throw new Error(failureMessage);
       }
-
-      // 探针：携带新 token 确认有效并补齐 uid/username。
-      const probeClient = createApiClient({ timeoutMs, getToken: async () => token, fetchImpl });
-      // 探针先过 normalizeResult 再读 info，与 account/validator 探针口径一致。
-      const probeRes = normalizeResult(await probeClient.get('/api/auth/info', { signal: session.signal }));
-
-      let uid = null;
-      let accountName = username;
-      let status = 'valid';
-      let statusDetail = null;
-      let lastCheckedAt = null;
-      const info = probeRes.ok && probeRes.data && typeof probeRes.data.info === 'object' && probeRes.data.info !== null
-        ? probeRes.data.info
-        : null;
-      if (info) {
-        uid = info.id ?? null;
-        if (typeof info.username === 'string' && info.username) {
-          accountName = info.username;
-        }
-        lastCheckedAt = new Date().toISOString();
-      } else {
-        if (session.signal && session.signal.aborted) {
-          throw new Error(MSG_ABORTED);
-        }
-        // 登录已成功：token 照常保存，探针失败只降级为 unknown。
-        status = 'unknown';
-        statusDetail = probeRes.ok
-          ? '登录成功，但账号信息返回异常，已保存登录凭据'
-          : '登录成功，但校验账号信息未通过（类型 ' + probeRes.kind
-            + (probeRes.status ? '，HTTP ' + probeRes.status : '') + '），已保存登录凭据';
-      }
-
-      await session.commit({
-        kind: 'grant',
-        payload: {
-          token,
-          uid,
-          username: accountName,
-          storedAt: new Date().toISOString(),
-          lastCheckedAt,
-          status,
-          statusDetail,
-        },
-      });
-      session.notify({ message: '登录成功' });
     },
   });
 }

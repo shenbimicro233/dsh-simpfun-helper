@@ -4,7 +4,8 @@
  */
 
 import { readVolatile } from './config.js';
-import { maskSecrets } from './api-client.js';
+import { maskSecrets, safeGet, safeText } from './safe-text.js';
+import { createFailure, throwIfAborted } from './errors.js';
 
 /** 默认在线维基索引地址（完整 HTTPS URL，即索引文档本身）。 */
 export const DEFAULT_DOCS_ONLINE_INDEX_URL = 'https://legacy.simpdoc.top/llms.txt';
@@ -19,10 +20,11 @@ const ONLINE_RELATIVE_PATH_RE = /^[A-Za-z0-9_\-./]+\.md$/;
 export class DocsOnlineError extends Error {
   /** 构造结构化错误：code 自动加 SIMPFUN_ 前缀，detail 为人读中文说明。 */
   constructor(code, detail) {
-    super('SIMPFUN_' + code + ' — ' + detail);
+    const failure = createFailure({ code: 'SIMPFUN_' + safeText(code, { limit: 80 }), domain: 'docs', category: 'docs', message: detail });
+    super(failure.code + ' — ' + failure.message);
     this.name = 'DocsOnlineError';
-    this.code = 'SIMPFUN_' + code;
-    this.detail = detail;
+    this.code = failure.code;
+    this.detail = failure.message;
   }
 }
 
@@ -72,14 +74,14 @@ function resolveOnlineSource(value) {
 function isWebSeamError(err) {
   return Boolean(err)
     && typeof err === 'object'
-    && (err.name === 'WebError' || (typeof err.code === 'string' && err.code.startsWith('WEB_')));
+    && (safeGet(err, 'name') === 'WebError' || (typeof safeGet(err, 'code') === 'string' && safeGet(err, 'code').startsWith('WEB_')));
 }
 
 /** 把 web 缝异常收敛为面向模型的中文结构化错误；不输出内部 stack 或原始异常细节。 */
 export function webErrorToDocsOnlineError(err) {
   if (err instanceof DocsOnlineError) return err;
   if (isWebSeamError(err)) {
-    const code = String(err.code || 'WEB_UNKNOWN');
+    const code = safeText(safeGet(err, 'code') || 'WEB_UNKNOWN', { limit: 80, singleLine: true });
     const TABLE = {
       WEB_PROVIDER_UNAVAILABLE: '未安装可用的网页抓取 provider（web 能力缝无可用后端）',
       WEB_PROVIDER_CONFIGURED_MISSING: '配置的抓取 provider 未挂载',
@@ -93,7 +95,7 @@ export function webErrorToDocsOnlineError(err) {
       WEB_BLOCKED_URL: '文档地址被拒绝',
       WEB_ABORTED: '请求已取消',
     };
-    const detail = TABLE[code] ?? `网页抓取失败（${code}）`;
+    const detail = Object.hasOwn(TABLE, code) ? TABLE[code] : `网页抓取失败（${code}）`;
     return new DocsOnlineError('WEB_FAILED', detail);
   }
   return new DocsOnlineError('UNAVAILABLE', '网络请求失败');
@@ -101,13 +103,14 @@ export function webErrorToDocsOnlineError(err) {
 
 /** 把在线失败压缩为中文短文案；不输出内部 stack 或原始异常。 */
 export function shortOnlineFailureReason(err) {
-  if (err instanceof DocsOnlineError) return err.detail;
+  if (safeGet(err, 'name') === 'DocsOnlineError') return safeText(safeGet(err, 'detail'));
   if (isWebSeamError(err)) return webErrorToDocsOnlineError(err).detail;
   return '网络请求失败';
 }
 
 /** 经 ctx.web.fetch 抓取一段文本（GET-only、无凭据；超时/上限/重定向由 provider 负责）。 */
 async function webFetchText(web, url, { signal } = {}) {
+  throwIfAborted(signal);
   if (!web || typeof web.fetch !== 'function') {
     throw new DocsOnlineError('WEB_SERVICE_UNAVAILABLE', 'DSH web 服务未挂载，无法访问在线文档；请检查安装是否包含 @deepseek-ai/dsh-web 及其抓取 provider');
   }
@@ -115,6 +118,7 @@ async function webFetchText(web, url, { signal } = {}) {
   try {
     result = await web.fetch({ url }, signal);
   } catch (err) {
+    throwIfAborted(signal);
     throw webErrorToDocsOnlineError(err);
   }
   const status = Number(result?.statusCode ?? 0);
