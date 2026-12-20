@@ -21,6 +21,8 @@ window.__ModuleLoader__.load({
     const AUTH_SUBMIT_URL = '/api/simpfun.auth';
     /** 终端授权组的实例列表端点（src/ui-routes.js 第六条端点）。 */
     const INSTANCES_URL = '/api/simpfun.instances';
+    /** 实例详情弹窗端点（src/ui-routes.js 总览只读端点）。 */
+    const DETAIL_URL = '/api/simpfun.overview.ins-detail';
     const INSTANCES_TTL_MS = 60000;
 
     /** 实例列表模块级缓存（60 秒 TTL + 在途去重；刷新按钮强制重取）。 */
@@ -62,6 +64,11 @@ window.__ModuleLoader__.load({
       myInstances: '我的实例', refresh: '刷新', updated: '数据更新时间',
       filterState: '全部状态', sort: '排序', sortName: '按名称', sortExpiry: '按到期日',
       unknown: '未知', startupState: '启动状态', emptyInstances: '暂无匹配实例。', cooldown: '请求冷却中，请等待',
+      detailEntry: '详情', detailId: '实例 ID', detailUuid: '故障排错 ID',
+      detailDisk: '磁盘占用', detailTraffic: '上行流量', detailImage: '镜像类型', detailKind: '当前实例类型',
+      detailPorts: '实例端口', detailAccess: '访问地址', detailAccessPort: '端口', detailPortDefault: '（默认）',
+      detailLoading: '加载中…', detailFailed: '获取失败', detailClose: '关闭',
+      detailCopy: '复制', detailCopied: '已复制', detailCopyError: '复制失败',
       accountTitle: '账号',
       configTitle: '配置',
       login: '登录简幻欢',
@@ -201,6 +208,17 @@ window.__ModuleLoader__.load({
       background: 'var(--dsw-alias-button-primary-fill,#4f6ef7)',
     };
     const secondaryButton = { ...buttonBase, color: TOKEN.text2, background: 'transparent', border: '1px solid ' + TOKEN.hover };
+    const detailCopyButton = {
+      font: 'inherit',
+      fontSize: 11,
+      cursor: 'pointer',
+      borderRadius: 5,
+      padding: '1px 8px',
+      marginLeft: 6,
+      color: TOKEN.text2,
+      background: 'transparent',
+      border: '1px solid ' + TOKEN.hover,
+    };
     /** 刷新按钮颜色由 simpfun-refresh 类按主题成对提供，这里只保留布局。 */
     const refreshButtonStyle = {
       font: 'inherit',
@@ -254,6 +272,12 @@ window.__ModuleLoader__.load({
         '.simpfun-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(280px,100%),1fr));gap:12px;min-width:0}' +
         '.simpfun-card{background:var(--dsw-alias-settings-card-fill,#f3f4f6);border:1px solid var(--dsw-alias-settings-card-stroke,#d9dce1);border-radius:var(--dsw-radius-md,12px);box-shadow:var(--dsw-shadow-lv1,none);padding:12px 14px;display:flex;flex-direction:column;gap:6px;min-width:0}' +
         '.simpfun-card strong{color:var(--dsw-alias-label-primary,#1f2328)}' +
+        '.simpfun-modal-backdrop{position:fixed;inset:0;z-index:6;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--dsw-alias-overlay-fill,rgba(0,0,0,.45))}' +
+        '.simpfun-modal{background:var(--dsw-alias-bg-layer-2,Canvas);color:var(--dsw-alias-label-primary,CanvasText);border:1px solid var(--dsw-alias-settings-card-stroke,#d9dce1);border-radius:var(--dsw-radius-md,12px);box-shadow:var(--dsw-shadow-lv1,none);max-height:80vh;max-width:560px;width:100%;overflow:auto;padding:12px 14px;display:flex;flex-direction:column;gap:8px;min-width:0;overflow-wrap:anywhere}' +
+        '.simpfun-spec-card{background:var(--dsw-alias-settings-card-fill,#f3f4f6);border:1px solid var(--dsw-alias-settings-card-stroke,#d9dce1);border-radius:var(--dsw-radius-sm,8px);padding:10px 12px;display:flex;flex-direction:column;align-items:flex-start;gap:6px}' +
+        '.simpfun-spec-point{font-size:13px;font-weight:600;line-height:1.5;margin:0;color:var(--dsw-alias-label-primary,#1f2328)}' +
+        '.simpfun-spec-badge{display:inline-block;font-size:11px;font-weight:600;line-height:18px;padding:0 6px;border-radius:4px;color:var(--dsw-alias-label-primary-foreground,#fff);background:var(--dsw-alias-button-primary-fill,#4f6ef7)}' +
+        '.simpfun-spec-line{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary,#5c6570)}' +
         '@media (max-width: 720px){.simpfun-home{gap:12px}.simpfun-hero h1{font-size:19px}}';
       document.head.appendChild(el);
     }
@@ -1200,16 +1224,212 @@ window.__ModuleLoader__.load({
     function displayValue(t, v) {
       return v == null ? t('unknown') : typeof v === 'boolean' ? (v ? '是' : '否') : String(v);
     }
+    /** 总览与实例状态文案：取消或超时按加载中处理（与账号 loading 模式一致），真实失败显示原因。 */
     function overviewMessage(t, result) {
       return !result ? t('stateLoading')
         : result.ok ? t('updated') + ' ' + new Date(result.fetchedAt).toLocaleString()
-          : result.reason === 'auth' ? t('gInstAuth')
-            : result.reason === 'cooldown' ? t('cooldown')
-              : result.msg || t('reqFailed');
+          : result.reason === 'cancelled' ? t('stateLoading')
+            : result.reason === 'auth' ? t('gInstAuth')
+              : result.reason === 'cooldown' ? t('cooldown')
+                : result.msg || t('reqFailed');
     }
 
-    /** 实例面板：刷新/冷却/筛选/排序工具行 + 响应式卡片网格。 */
-    function InstancePanel({ t, data, busy, remaining, filter, setFilter, sort, setSort, refresh, cancel }) {
+    /** 字节量按 GB 保留两位展示；缺失、负数或非数值显示未知。 */
+    function formatBytes(t, value) {
+      const bytes = typeof value === 'number' ? value
+        : typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN;
+      if (!Number.isFinite(bytes) || bytes < 0) return t('unknown');
+      return (bytes / 1073741824).toFixed(2) + ' GB';
+    }
+
+    /** 带单位的标量展示：缺失、空串或非有限数值显示未知。 */
+    function unitValue(t, value, unit) {
+      return value == null || value === '' || typeof value === 'number' && !Number.isFinite(value)
+        ? t('unknown')
+        : displayValue(t, value) + unit;
+    }
+
+    /** 详情失败原因文案：取消或超时仍显示重试提示，不回退成加载中文案。 */
+    function detailFailureText(t, failure) {
+      return failure && failure.reason === 'cancelled' ? t('reqFailed') : overviewMessage(t, failure);
+    }
+
+    /** 判断实例列表预载的详情投影是否可直接展示。 */
+    function isPreloadedDetail(value) {
+      return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    /** 复制纯文本：优先 clipboard API，失败回退临时 textarea；不写日志。 */
+    async function copyPlainText(value) {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(value);
+          return true;
+        } catch {
+          // 落到回退路径重试。
+        }
+      }
+      if (typeof document === 'undefined' || typeof document.createElement !== 'function'
+        || !document.body || typeof document.execCommand !== 'function') return false;
+      let area = null;
+      try {
+        area = document.createElement('textarea');
+        area.value = value;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        return document.execCommand('copy') === true;
+      } catch {
+        return false;
+      } finally {
+        if (area && area.parentNode) area.parentNode.removeChild(area);
+      }
+    }
+
+    /** 实例详情弹窗：优先展示实例列表预载的同源详情，缺失时挂载即经只读端点拉取一次；关闭/卸载即中止，无轮询。 */
+    function InstanceDetailModal({ t, instanceName, insId, identity, preloaded, onClose }) {
+      const [view, setView] = useState(() => isPreloadedDetail(preloaded)
+        ? { phase: 'ready', detail: preloaded }
+        : { phase: 'loading' });
+      const [copyNote, setCopyNote] = useState(null);
+      const copyTimer = useRef(null);
+      const aliveRef = useRef(true);
+      useEffect(() => () => {
+        aliveRef.current = false;
+        clearTimeout(copyTimer.current);
+      }, []);
+      async function onCopyRow(key, value) {
+        const ok = await copyPlainText(value);
+        if (!aliveRef.current) return;
+        setCopyNote({ key, ok });
+        clearTimeout(copyTimer.current);
+        copyTimer.current = setTimeout(() => setCopyNote(null), 1500);
+      }
+      useEffect(() => {
+        if (isPreloadedDetail(preloaded)) return undefined;
+        const controller = new AbortController();
+        let alive = true;
+        const timer = setTimeout(() => controller.abort(), 15000);
+        (async () => {
+          try {
+            const response = await fetch(DETAIL_URL + '?id=' + encodeURIComponent(insId), {
+              signal: controller.signal,
+              cache: 'no-store',
+            });
+            const body = await response.json();
+            if (!alive) return;
+            if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.ok !== 'boolean') {
+              setView({ phase: 'failed', failure: { ok: false, reason: 'network' } });
+              return;
+            }
+            if (identity && typeof body.identity === 'string' && body.identity !== identity) {
+              setView({ phase: 'failed', failure: { ok: false, reason: 'identity' } });
+              return;
+            }
+            setView(body.ok ? { phase: 'ready', detail: body } : { phase: 'failed', failure: body });
+          } catch {
+            if (alive) {
+              setView({ phase: 'failed', failure: { ok: false, reason: controller.signal.aborted ? 'cancelled' : 'network' } });
+            }
+          } finally {
+            clearTimeout(timer);
+          }
+        })();
+        return () => {
+          alive = false;
+          clearTimeout(timer);
+          controller.abort();
+        };
+      }, [insId]);
+      useEffect(() => {
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined;
+        const onKey = event => {
+          if (event && event.key === 'Escape') onClose();
+        };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+      }, [onClose]);
+
+      const backdrop = h('div', { className: 'simpfun-modal-backdrop', onClick: onClose },
+        h('div', {
+          className: 'simpfun-modal',
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-labelledby': 'simpfun-detail-title',
+          onClick: event => event.stopPropagation(),
+        },
+        h('h4', { id: 'simpfun-detail-title', style: sectionTitleStyle }, instanceName),
+        view.phase === 'loading'
+          ? h('p', { style: msgStyle }, t('detailLoading'))
+          : view.phase === 'failed'
+            ? h('p', { style: msgStyle }, t('detailFailed') + '：' + detailFailureText(t, view.failure))
+            : null,
+        view.phase === 'ready' ? (() => {
+          const game = view.detail.game || {};
+          const traffic = view.detail.traffic || {};
+          const spec = view.detail.spec || {};
+          const ports = Array.isArray(view.detail.ports) ? view.detail.ports : [];
+          const access = view.detail.access;
+          const uuid = view.detail.uuid != null && view.detail.uuid !== '' ? String(view.detail.uuid) : null;
+          const accessIp = access && access.ip != null && access.ip !== '' ? String(access.ip) : null;
+          const accessPort = access && access.port != null && access.port !== '' ? String(access.port) : null;
+          const rows = [
+            [t('detailId'), displayValue(t, view.detail.id)],
+            [t('detailUuid'), displayValue(t, uuid), uuid],
+            [t('detailDisk'), '已使用 ' + formatBytes(t, view.detail.diskBytes)
+              + ' / 免费最大 ' + unitValue(t, spec.diskGb != null ? spec.diskGb : view.detail.diskTotal, 'GB')],
+            [t('detailTraffic'), '剩余 ' + formatBytes(t, traffic.remainBytes)
+              + ' / 每日免费 ' + unitValue(t, traffic.planGb, 'GB')],
+            [t('detailImage'), displayValue(t, game.name) + ' - ' + displayValue(t, game.kind) + ' - ' + displayValue(t, game.version)],
+            [t('detailPorts'), ports.length
+              ? ports.map(port => displayValue(t, port && typeof port === 'object' ? port.port : port)
+                + (port && port.isDefault === true ? t('detailPortDefault') : '')).join(' / ')
+              : displayValue(t, null)],
+            [t('detailAccess'), displayValue(t, accessIp), accessIp],
+            [t('detailAccessPort'), displayValue(t, accessPort), accessPort],
+          ];
+          return [
+            ...rows.map(([label, value, copyValue]) => h('p', { key: label, style: msgStyle },
+              label + '：' + value,
+              copyValue != null
+                ? h('button', {
+                  type: 'button',
+                  style: detailCopyButton,
+                  onClick: () => onCopyRow(label, copyValue),
+                }, copyNote && copyNote.key === label
+                  ? (copyNote.ok ? t('detailCopied') : t('detailCopyError'))
+                  : t('detailCopy'))
+                : null,
+            )),
+            h('div', { key: 'detail-spec', style: { display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 } },
+              h('p', { style: msgStyle }, t('detailKind')),
+              h('div', { className: 'simpfun-spec-card' },
+                h('p', { className: 'simpfun-spec-point' }, unitValue(t, spec.point, ' 积分/天')),
+                h('span', { className: 'simpfun-spec-badge' }, displayValue(t, spec.grade)),
+                h('div', { className: 'simpfun-spec-line' },
+                  h('span', null, 'CPU：' + unitValue(t, spec.cpu, '核')),
+                  h('span', null, '内存：' + unitValue(t, spec.ram, 'G')),
+                ),
+                h('div', { className: 'simpfun-spec-line' },
+                  h('span', null, '硬盘：' + unitValue(t, spec.diskGb, 'GB')),
+                  h('span', null, '流量：' + unitValue(t, spec.trafficGb, 'GB')),
+                ),
+              ),
+            ),
+          ];
+        })() : null,
+        h('div', { style: rowStyle },
+          h('button', { type: 'button', style: secondaryButton, onClick: onClose }, t('detailClose')),
+        ),
+        ),
+      );
+      return backdrop;
+    }
+
+    /** 实例面板：刷新/冷却/筛选/排序工具行 + 响应式卡片网格；卡片详情按钮经 onDetail 打开弹窗。 */
+    function InstancePanel({ t, data, busy, remaining, filter, setFilter, sort, setSort, refresh, cancel, onDetail }) {
       const all = (data.instances?.ok ? data.instances : data.instances?.previous)?.instances || [];
       const list = all.filter(item => !filter || startupStateText(t, item) === filter);
       list.sort((a, b) => sort === 'expiry'
@@ -1252,7 +1472,12 @@ window.__ModuleLoader__.load({
           onChange: e => setSort(e.target.value),
         }, h('option', { value: 'name' }, t('sortName')), h('option', { value: 'expiry' }, t('sortExpiry'))),
       ),
-      h('p', { role: 'status', style: hintStyle }, overviewMessage(t, data.instances)),
+      h('div', { role: 'status', style: rowStyle },
+        busy && !(data.instances?.ok ? data.instances : data.instances?.previous)
+          ? h('div', { className: 'simpfun-spinner', style: { width: 14, height: 14, borderWidth: 2 }, 'aria-hidden': 'true' })
+          : null,
+        h('p', { style: hintStyle }, overviewMessage(t, data.instances)),
+      ),
       data.instances && !list.length ? h('p', { style: hintStyle }, t('emptyInstances')) : null,
       h('div', { className: 'simpfun-grid' },
         ...list.map(item => h('article', { key: item.id, className: 'simpfun-card' },
@@ -1260,6 +1485,13 @@ window.__ModuleLoader__.load({
           h('p', { style: hintStyle }, 'ID ' + item.id + ' · ' + t('startupState') + '：' + startupStateText(t, item)),
           h('p', { style: hintStyle }, 'CPU ' + displayValue(t, item.cpu) + ' 核 · 内存 ' + displayValue(t, item.ram)
             + ' GB · 磁盘 ' + displayValue(t, item.disk) + ' GB'),
+          h('div', { style: rowStyle },
+            h('button', {
+              type: 'button',
+              style: secondaryButton,
+              onClick: () => onDetail?.(item.id),
+            }, t('detailEntry')),
+          ),
         ))),
       );
     }
@@ -1291,7 +1523,7 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 桌面主页：欢迎区 + 账号卡 + 实例/文件传输/设置标签页。
+     * 桌面主页：欢迎区 + 账号卡 + 实例/文件传输/设置标签页；实例详情弹窗在主页顶层渲染。
      * 请求生命周期沿用总览约束：合并/取消/换号丢弃/冷却；标签切换不重复 fetch。
      */
     function DesktopHome({ t, configForms }) {
@@ -1302,6 +1534,7 @@ window.__ModuleLoader__.load({
       const [clock, setClock] = useState(Date.now());
       const [tab, setTab] = useState(TAB_INSTANCES);
       const [op, setOp] = useState(null);
+      const [detailId, setDetailId] = useState(null);
       const sequence = useRef(0);
       const controllers = useRef(new Set());
       const locked = useRef(false);
@@ -1393,9 +1626,12 @@ window.__ModuleLoader__.load({
       const accountResolved = accountState?.ok ? accountState : accountState?.previous;
       const account = accountResolved?.account;
       const heroStatus = account ? null
-        : accountState && !accountState.ok && accountState.reason !== 'cancelled'
-          ? overviewMessage(t, accountState)
-          : t('stateLoading');
+        : accountState && !accountState.ok ? overviewMessage(t, accountState) : t('stateLoading');
+      const allInstances = (data.instances?.ok ? data.instances : data.instances?.previous)?.instances || [];
+      const detailInstance = detailId != null
+        ? allInstances.find(item => String(item.id) === String(detailId))
+        : null;
+      const detailName = detailInstance && detailInstance.name ? detailInstance.name : String(detailId);
       const tabs = [
         { key: TAB_INSTANCES, label: t('tabInstances') },
         { key: TAB_TRANSFER, label: t('tabTransfer') },
@@ -1416,9 +1652,18 @@ window.__ModuleLoader__.load({
           }, item.label)),
         ),
         tab === TAB_INSTANCES ? h(InstancePanel, {
-          t, data, busy, remaining, filter, setFilter, sort, setSort, refresh, cancel,
+          t, data, busy, remaining, filter, setFilter, sort, setSort, refresh, cancel, onDetail: setDetailId,
         }) : tab === TAB_TRANSFER ? h(TransferPanel, { t, configForms, op, setOp })
           : h(SettingsPanel, { t, configForms, op, setOp }),
+        detailId != null ? h(InstanceDetailModal, {
+          key: 'detail:' + detailId,
+          t,
+          instanceName: detailName,
+          insId: String(detailId),
+          identity: identityRef.current,
+          preloaded: isPreloadedDetail(detailInstance?.detail) ? detailInstance.detail : null,
+          onClose: () => setDetailId(null),
+        }) : null,
       );
     }
 

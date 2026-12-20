@@ -142,3 +142,43 @@ export function projectInstances(data) {
     ...pickFields(item, ['name', 'state', 'status', 'cpu', 'ram', 'disk', 'endtime', 'ip', 'port']), id: String(item.id),
   })) };
 }
+
+/** 实例详情投影：detail 信封的白名单字段（身份/磁盘/流量/镜像/实例规格/端口/访问地址），缺失值为 null，不透传原始对象。 */
+export function projectInsDetail(data) {
+  const raw = data?.data;
+  const id = raw?.id;
+  const allocation = raw?.default_allocation;
+  return {
+    id: typeof id === 'number' && Number.isFinite(id) || typeof id === 'string' && id !== '' ? String(id) : null,
+    uuid: scalar(raw?.uuid),
+    status: scalar(raw?.status),
+    state: scalar(raw?.state),
+    diskBytes: scalar(raw?.utilization?.disk_bytes),
+    diskTotal: scalar(raw?.disk),
+    game: {
+      name: scalar(raw?.game_info?.game_name),
+      kind: scalar(raw?.game_info?.kind_name),
+      version: scalar(raw?.game_info?.version_name),
+    },
+    traffic: {
+      planGb: scalar(raw?.traffic?.plan),
+      remainBytes: scalar(raw?.traffic?.remain_bytes),
+    },
+    ports: Array.isArray(raw?.allocations)
+      ? raw.allocations
+        .filter(item => item != null && Number.isFinite(item.port))
+        .map(item => ({ port: scalar(item.port), isDefault: scalar(item.is_default) }))
+      : [],
+    access: allocation && typeof allocation === 'object' && !Array.isArray(allocation)
+      ? { ip: scalar(allocation.ip), port: scalar(allocation.port) }
+      : null,
+    spec: {
+      grade: scalar(raw?.area_grade),
+      point: scalar(raw?.point),
+      cpu: scalar(raw?.cpu),
+      ram: scalar(raw?.ram),
+      diskGb: scalar(raw?.disk),
+      trafficGb: scalar(raw?.traffic?.plan),
+    },
+  };
+}

@@ -1,7 +1,6 @@
 /**
  * 桌面主页与配置卡的 Host 侧 JSON 端点（connection.fetch 精确路由；client.js 以
  * 同源相对路径 /api/simpfun.* 调用，浏览器会话自动携带认证）。
- * 基础六条端点：status/login/logout/authstate/auth/instances；总览另注册 account/instances 两条只读端点。
  * 异常兜底为固定 500 文案，不落请求体与错误细节，永不含 token/凭据。
  */
 
@@ -10,7 +9,7 @@ import { API_TOKEN_KEY, deleteApiToken, deleteSftpRecords } from './credentials.
 import { normalizeResult } from './normalize.js';
 import { maskSecrets, safeGet, safeText } from './safe-text.js';
 import { reportFailure, runDetached } from './error-boundaries.js';
-import { createOverviewService, projectAccount, projectInstances } from './overview.js';
+import { createOverviewService, projectAccount, projectInstances, projectInsDetail } from './overview.js';
 
 /** 端点路径（/api 前缀带前导斜杠）。 */
 const ENDPOINT_STATUS = '/api/simpfun.status';
@@ -262,13 +261,15 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
             const detail = await overview.query(
               'detail:' + item.id,
               '/api/ins/' + encodeURIComponent(item.id) + '/detail',
-              data => ({ status: data?.data?.status ?? null, state: data?.data?.state ?? null }),
+              projectInsDetail,
               request?.signal,
             );
+            const { ok: detailOk, fetchedAt: detailFetchedAt, ...detailProjection } = detail;
             return {
               ...item,
-              status: detail.ok ? detail.status ?? null : null,
-              state: detail.ok && detail.state != null ? detail.state : item.state,
+              status: detailOk ? detail.status ?? null : null,
+              state: detailOk && detail.state != null ? detail.state : item.state,
+              ...(detailOk ? { detail: detailProjection } : {}),
             };
           }));
           return jsonResponse({ ...result, instances, identity, identityChanged });
@@ -277,6 +278,35 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
         }
       },
     })),
+    /** GET overview ins-detail：登录守卫 + 实例 ID 前置校验 + detail 白名单投影（非法 id 不触上游）。 */
+    ctx.connection.fetch.register({
+      path: '/api/simpfun.overview.ins-detail',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      async fetch(request) {
+        try {
+          const state = await authState(ctx);
+          const identity = state.uid + '/' + state.username;
+          const identityChanged = overview.setIdentity(identity);
+          if (state.state === 'absent' || state.state === 'invalid' || state.state === 'blocked') {
+            return jsonResponse({ ok: false, reason: 'auth', identity, identityChanged });
+          }
+          const id = new URL(request.url, 'http://localhost').searchParams.get('id') ?? '';
+          if (!/^\d{1,16}$/.test(id)) {
+            return jsonResponse({ ok: false, reason: 'invalid-id', msg: '实例 ID 无效。', identity, identityChanged });
+          }
+          const result = await overview.query(
+            'detail:' + id,
+            '/api/ins/' + encodeURIComponent(id) + '/detail',
+            projectInsDetail,
+            request?.signal,
+          );
+          return jsonResponse({ ...result, identity, identityChanged });
+        } catch {
+          return jsonResponse(INTERNAL_ERROR_PAYLOAD, 500);
+        }
+      },
+    }),
     ctx.connection.fetch.register({
       path: ENDPOINT_INSTANCES,
       methods: ['GET'],
