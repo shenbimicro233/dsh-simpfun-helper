@@ -69,7 +69,10 @@ async function checkUploadRoots(client, directories, signal) {
   }
 }
 
-/** 首个名额可排队，附加连接只使用当下空闲名额；接池时优先取池内同实例空闲连接。 */
+/**
+ * 首个名额排队（多 job 竞争时 FIFO 等待既有槽位释放），附加连接只使用当下空闲名额；
+ * 接池时优先取池内同实例空闲连接。
+ */
 async function connectWorkers(spec, clients, handles) {
   const { pool, concurrency, signal, credential, clientFactory = defaultClientFactory, connectionPool } = spec;
   if (pool.activeCount() >= pool.getMax()) spec.onProgress?.(`等待并发槽位（${pool.activeCount()}/${pool.getMax()} 使用中）…`);
@@ -101,7 +104,7 @@ async function connectWorkers(spec, clients, handles) {
       pool.release();
     }
   }));
-  return errors;
+  return { errors };
 }
 
 export async function runSftpBatch(spec) {
@@ -149,7 +152,10 @@ export async function runSftpBatch(spec) {
   function progress(force = false) {
     if (!onProgress || (!force && Date.now() - last < 500)) return;
     last = Date.now();
-    const size = operation === 'delete' ? '' : ` · ${formatBytes(bytes + inFlightBytes)}/${formatBytes(totalBytes)}`;
+    // Full access 文件清单下载的大小在执行期 fstat 后逐文件得知：分母未知时只显示已传输字节。
+    const knownTotal = operation !== 'delete' && Number.isFinite(totalBytes) && totalBytes > 0;
+    const size = knownTotal ? ` · ${formatBytes(bytes + inFlightBytes)}/${formatBytes(totalBytes)}`
+      : operation === 'delete' ? '' : ` · ${formatBytes(bytes + inFlightBytes)}`;
     emit(onProgress, `已完成 ${done}/${files.length} 项${size}`);
   }
   function consumeBytes(delta) {
@@ -166,6 +172,12 @@ export async function runSftpBatch(spec) {
       if (!stopped()) unconfirmed = await checkNewSources(batch, signal);
     }
     if (operation !== 'download') return;
+    if (maxBytes === undefined) {
+      // Full access 无配额概念：不做批级逐文件 stat——大小在执行期 open+fstat 取得（每文件省 1 往返），
+      // 普通文件判断/大小合法性/单文件超配额检查仍在写入前完成（downloadToLocal validateSize）。
+      // 受限下载（maxBytes 有配额）保持下方批级逐文件 stat：配额预检在任何写入前完成。
+      return;
+    }
     await distribute(clients, files, stopped, async (client, file, index) => {
       const item = items[index];
       try {
@@ -216,7 +228,12 @@ export async function runSftpBatch(spec) {
         sizeBytes: file.bytes, sizeMB: file.bytes / 1048576,
         uploadWriteConcurrency: spec.uploadWriteConcurrency, uploadChunkSizeBytes: spec.uploadChunkSizeBytes,
         downloadReadConcurrency: spec.downloadReadConcurrency,
-        remoteSize: item.bytes, maxBytes, consumeBytes, validateLocalWrite,
+        remoteSize: maxBytes === undefined ? undefined : item.bytes, maxBytes, consumeBytes, validateLocalWrite,
+        onSize: maxBytes === undefined ? (size) => {
+          // Full access：大小一律执行期取得（含目录展开项，readdir 快照只用于审批摘要），回填清单供进度与完成字节数累计。
+          item.bytes = size;
+          totalBytes += size;
+        } : undefined,
         onProgress: files.length === 1 ? line => emit(onProgress, line) : undefined,
         onBytes: onProgress && files.length > 1 ? onBytes : undefined,
       });
@@ -239,7 +256,7 @@ export async function runSftpBatch(spec) {
     }
   }
   try {
-    const errors = await connectWorkers({ ...spec, onProgress: line => emit(onProgress, line) }, clients, handles);
+    const { errors } = await connectWorkers({ ...spec, onProgress: line => emit(onProgress, line) }, clients, handles);
     for (const error of errors) remember(error);
     if (!clients.length && !signal?.aborted) {
       facts.refused = errors.some(err => REFUSED_RE.test(safeText(err, { limit: 4000 })));

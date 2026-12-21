@@ -64,6 +64,19 @@ export function resetSftpEvents() {
   events = [];
 }
 
+/** 统计时间窗口内的连接类失败（disconnected/refused）；不足 2 次返回 null。 */
+export function recentConnectionFailures(windowMs = 120000) {
+  const floor = Date.now() - windowMs;
+  let count = 0;
+  for (const event of events) {
+    const at = Date.parse(event.time);
+    if (!Number.isFinite(at) || at < floor) continue;
+    if (event.disconnected || event.refused) count += 1;
+  }
+  if (count < 2) return null;
+  return { count, windowMs };
+}
+
 /** 汇总快速断连线索与结果未知记录。 */
 export function summarizeSftpEvents() {
   const fastDisconnects = events.filter((event) =>

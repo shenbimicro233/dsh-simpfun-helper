@@ -11,7 +11,7 @@ import { readSftpRecord, sftpKey, writeSftpRecord } from './credentials.js';
 import { normalizeResult } from './normalize.js';
 import { maskSecrets, safeGet, safeText } from './safe-text.js';
 import { classifySftpError, toToolError } from './errors.js';
-import { recordSftpEvent } from './diagnostics.js';
+import { recentConnectionFailures, recordSftpEvent } from './diagnostics.js';
 import {
   DEFAULT_READ_MAX_LINES, buildConnectOptions, closeClient, defaultClientFactory, ensureNotAborted,
   maskCredentialText, operationError, raceAbort, remoteType, remoteWalk, runSftpOperation,
@@ -662,6 +662,8 @@ async function executeLocked(ctx, config, deps, prepared, signal, hooks) {
     }
     if (!refreshed.ok) {
       const lines = [renderSftpCredentialFailure(refreshed)];
+      const networkNote = networkContextNote();
+      if (networkNote) lines.push(networkNote);
       if (check.batch) lines.push(unstartedSummary(check));
       if (persistNote) lines.push(persistNote);
       lines.push(`${permissionNote}；执行结果：失败（凭据刷新失败）。`);
@@ -675,6 +677,8 @@ async function executeLocked(ctx, config, deps, prepared, signal, hooks) {
       const lines = [
         '连接被拒绝：已强制刷新凭据并重试一次仍失败。可能是实例未开机、端口未放行或平台已轮换凭据，请稍后重试或到简幻欢官方面板确认。',
       ];
+      const networkNote = networkContextNote();
+      if (networkNote) lines.push(networkNote);
       if (check.batch) lines.push(unstartedSummary(check));
       if (persistNote) lines.push(persistNote);
       lines.push(`${permissionNote}；执行结果：失败（重试后仍被拒绝）。`);
@@ -684,6 +688,8 @@ async function executeLocked(ctx, config, deps, prepared, signal, hooks) {
   }
   const body = result.text || result.message || 'SFTP 操作失败。';
   const lines = [maskSecrets(maskCredentialText(body, usedCredential))];
+  const networkNote = !result.ok && (result.disconnected || result.refused) ? networkContextNote() : '';
+  if (networkNote) lines.push(networkNote);
   if (persistNote) lines.push(persistNote);
   lines.push(result.items ? `${permissionNote}。` : `${permissionNote}；执行结果：${result.ok ? '成功' : '失败'}。`);
   lines.push(audit);
@@ -694,9 +700,13 @@ async function executeLocked(ctx, config, deps, prepared, signal, hooks) {
 export function renderSftpCredentialFailure(credential) {
   const head = `SFTP 连接未建立：凭据获取失败（${safeText(safeGet(credential, 'msg'), { fallback: '服务端未给出说明' })}）。`;
   const lines = [head];
-  const isQueue = (credential.kind === 'business' || credential.kind === 'http')
-    && (credential.status === 403 || credential.code === 403 || String(credential.msg || '').includes('任务队列'));
-  if (isQueue) {
+  const msgText = String(credential.msg || '');
+  const isNoPermission = msgText.includes('没有权限');
+  const isQueue = !isNoPermission && (credential.kind === 'business' || credential.kind === 'http')
+    && (credential.status === 403 || credential.code === 403 || msgText.includes('任务队列'));
+  if (isNoPermission) {
+    lines.push('实例可能已被删除或重建（可用 simpfun_instances 对照当前实例列表后再操作）。');
+  } else if (isQueue) {
     lines.push('实例任务队列占用中：请稍后重试。');
   } else if (credential.kind === 'auth-invalid') {
     lines.push('简幻欢凭据已失效，操作未完成；请提示用户在「简幻欢」侧栏重新登录后重试。');
@@ -708,6 +718,17 @@ export function renderSftpCredentialFailure(credential) {
     lines.push('请稍后重试；若持续出现请反馈平台接口变更。');
   }
   return lines.join('\n');
+}
+
+/** 近期多次连接类失败时的网络归因提示（只提示线索不判定；无近期聚集返回空串）。 */
+function networkContextNote() {
+  try {
+    const recent = recentConnectionFailures(120000);
+    if (!recent) return '';
+    return `检测到近期多次连接类失败（2 分钟内 ${recent.count} 次）：疑似本地网络中断或服务端不可达，建议检查网络后重试。`;
+  } catch {
+    return '';
+  }
 }
 
 /** 内置本地白名单根（localFileRoots 未配置时的默认——工作区/桌面/下载）。 */
@@ -796,20 +817,23 @@ export async function runSftpReadonly(ctx, config, deps, { operation, instanceId
       throw toToolError('SFTP 操作已取消（收到中止信号），未建立连接。');
     }
     if (!refreshed.ok) {
-      throw toToolError(renderSftpCredentialFailure(refreshed));
+      const note = (refreshed.kind === 'network' || refreshed.kind === 'timeout') ? networkContextNote() : '';
+      throw toToolError(renderSftpCredentialFailure(refreshed) + note);
     }
     credential = refreshed;
     connectionPool.invalidate(id);
     result = await runSftpOperation({ ...spec, credential: refreshed, disableReadRetry: true });
     if (result?.refused) {
-      throw toToolError('连接被拒绝：已强制刷新凭据并重试一次仍失败。可能是实例未开机、端口未放行或平台已轮换凭据，请稍后重试或到简幻欢官方面板确认。');
+      const note = networkContextNote();
+      throw toToolError('连接被拒绝：已强制刷新凭据并重试一次仍失败。可能是实例未开机、端口未放行或平台已轮换凭据，请稍后重试或到简幻欢官方面板确认。' + note);
     }
   }
   if (!result.ok) {
     if (operation === 'read' && isNotFoundFailure(result)) {
       throw toToolError(maskSecrets(maskCredentialText(`文件不存在：${remote}`, credential)));
     }
-    throw toToolError(result.message || 'SFTP 操作失败。');
+    const note = (result.disconnected || result.refused) ? networkContextNote() : '';
+    throw toToolError((result.message || 'SFTP 操作失败。') + note);
   }
   if (operation === 'read') return result.text;
   if (operation === 'list') {
@@ -877,7 +901,10 @@ export async function executeSftp(ctx, config, deps, args, exec = {}, options = 
       if (exec.signal?.aborted) return 'SFTP 操作已取消（收到中止信号），未获取凭据。';
       const expandCredential = await getSftpCredential(ctx, config, deps, instanceId, exec.signal);
       if (exec.signal?.aborted) return 'SFTP 操作已取消（收到中止信号），未建立连接。';
-      if (!expandCredential.ok) return renderSftpCredentialFailure(expandCredential);
+      if (!expandCredential.ok) {
+        const note = (expandCredential.kind === 'network' || expandCredential.kind === 'timeout') ? networkContextNote() : '';
+        return renderSftpCredentialFailure(expandCredential) + note;
+      }
       const expanded = await expandRemoteDownloadItems({
         ctx,
         instanceId,
@@ -980,6 +1007,8 @@ export async function executeSftp(ctx, config, deps, args, exec = {}, options = 
   }
   if (!credential.ok) {
     const lines = [renderSftpCredentialFailure(credential)];
+    const networkNote = (credential.kind === 'network' || credential.kind === 'timeout') ? networkContextNote() : '';
+    if (networkNote) lines.push(networkNote);
     lines.push(`${permissionNote}；执行结果：未执行（凭据获取失败）。`);
     if (options.throwOnFailure) throw toToolError(lines.join('\n'));
     return lines.join('\n');

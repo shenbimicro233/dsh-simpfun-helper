@@ -1260,9 +1260,6 @@ async function parallelDownloadChunks(sftp, spec) {
 /** 按整批预算计入续传前缀与每个数据块，校验完整后原子替换目标。 */
 async function downloadToLocal(client, spec) {
   const { remote, local, maxBytes, signal, resume, consumeBytes, validateLocalWrite } = spec;
-  const size = spec.remoteSize ?? await raceAbort(statDownloadSize(client, remote), signal);
-  if (!Number.isSafeInteger(size) || size < 0) throw new Error(`远程文件大小非法：${remote}`);
-  if (size > maxBytes) throw new Error(`远程文件 ${remote} 大小 ${formatSize(size)} 超过受限传输配额（${formatSize(maxBytes)}）：未写入本地文件。`);
   const temp = `${local}.simpsftp.part`;
   const progress = makeProgressReporter(spec.onProgress, spec.credential);
   const recheck = async () => {
@@ -1271,57 +1268,92 @@ async function downloadToLocal(client, spec) {
     ensureNotAborted(signal);
   };
   await recheck();
-  // resume 的已完成项跳过（镜像 upload 的等大跳过语义）：本地目标已存在且与远端等长 → 不打开
-  // .part、不重传。按长度比对不验证内容前缀（与续传语义一致）。
-  if (resume) {
-    let localInfo = null;
-    try {
-      localInfo = await lstat(local);
-    } catch {
-      localInfo = null;
+  // 大小来源（预检语义在任何写入前完成）：受限下载的批级预检已传入 remoteSize 时直接使用；
+  // Full access 无批级 stat，主路径（并行分片可用且具备 fstat）改为 open 后 fstat 取 size——
+  // 每文件省 1 次独立 statDownloadSize 往返，fstat 的信息时序与独立 stat 等价或更新（活跃文件
+  // 放宽语义不变：读到流 EOF，仅 total < size 失败）；回退路径（fake/异常环境缺 read 或 fstat）
+  // 保留独立 stat 语义。普通文件判断与大小合法性在各来源处统一校验。
+  const validateSize = (value) => {
+    if (!Number.isSafeInteger(value) || value < 0) throw new Error(`远程文件大小非法：${remote}`);
+    if (maxBytes !== undefined && value > maxBytes) {
+      throw new Error(`远程文件 ${remote} 大小 ${formatSize(value)} 超过受限传输配额（${formatSize(maxBytes)}）：未写入本地文件。`);
     }
-    if (localInfo && localInfo.isFile() && !localInfo.isSymbolicLink() && localInfo.size === size) {
-      ensureNotAborted(signal);
-      await recheck();
-      return `远端 ${remote} 已有等长本地文件（${formatSize(size)}），按续传语义跳过下载。`;
-    }
-  }
-  await mkdir(dirname(local), { recursive: true });
-  await recheck();
-  const { file, info } = await openDownloadTemp(temp, resume);
-  const start = resume && info.size <= size ? info.size : 0;
-  let total = 0;
-  const count = (delta) => {
-    ensureNotAborted(signal);
-    total += delta;
-    try {
-      if (consumeBytes?.(delta) === false || total > maxBytes) throw new Error('下载额度不足。');
-    } catch (cause) {
-      throw new Error(`远程文件 ${remote} 实际传输 ${formatSize(total)} 超过受限传输配额，已中止，本地目标未被改动。`, { cause });
-    }
-    spec.onBytes?.(total);
-    progress?.line(`下载 ${formatSize(total)}/${formatSize(size)}`);
+    return value;
   };
+  const sftp = client && client.sftp;
+  let size = spec.remoteSize;
+  let handle = null;
   let streamGuard = null;
+  let file = null;
+  let info = null;
+  // 同步捕获句柄值再置空：微任务回调读闭包变量会拿到 null，sftp.close(null) 抛错被吞且句柄泄漏。
+  const closeHandle = () => {
+    if (!handle) return Promise.resolve();
+    const target = handle;
+    handle = null;
+    return Promise.resolve().then(() => sftpClose(sftp, target)).catch(() => {});
+  };
   try {
+    if (size === undefined && supportsParallelDownload(client) && typeof sftp.fstat === 'function') {
+      // 主路径：open 后 fstat 取 size（调用方未传 onSize 时仅为省往返；句柄复用于分片读取）。
+      handle = await raceAbort(sftpOpen(sftp, remote, 'r'), signal);
+      const stats = await raceAbort(sftpFstat(sftp, handle), signal).catch(async (err) => {
+        await closeHandle();
+        throw operationError(err);
+      });
+      if (remoteType(stats) !== 'file') {
+        await closeHandle();
+        throw new Error(`下载仅支持普通文件：${remote}`);
+      }
+      size = validateSize(stats.size);
+      spec.onSize?.(size);
+    } else if (size === undefined) {
+      size = validateSize(await raceAbort(statDownloadSize(client, remote), signal));
+      spec.onSize?.(size);
+    }
+    // resume 的已完成项跳过（镜像 upload 的等大跳过语义）：本地目标已存在且与远端等长 → 不打开
+    // .part、不重传。按长度比对不验证内容前缀（与续传语义一致）。
+    if (resume) {
+      let localInfo = null;
+      try {
+        localInfo = await lstat(local);
+      } catch {
+        localInfo = null;
+      }
+      if (localInfo && localInfo.isFile() && !localInfo.isSymbolicLink() && localInfo.size === size) {
+        ensureNotAborted(signal);
+        await recheck();
+        return `远端 ${remote} 已有等长本地文件（${formatSize(size)}），按续传语义跳过下载。`;
+      }
+    }
+    await mkdir(dirname(local), { recursive: true });
+    await recheck();
+    ({ file, info } = await openDownloadTemp(temp, resume));
+    const start = resume && info.size <= size ? info.size : 0;
+    let total = 0;
+    const count = (delta) => {
+      ensureNotAborted(signal);
+      total += delta;
+      try {
+        if (consumeBytes?.(delta) === false || total > maxBytes) throw new Error('下载额度不足。');
+      } catch (cause) {
+        throw new Error(`远程文件 ${remote} 实际传输 ${formatSize(total)} 超过受限传输配额，已中止，本地目标未被改动。`, { cause });
+      }
+      spec.onBytes?.(total);
+      progress?.line(`下载 ${formatSize(total)}/${formatSize(size)}`);
+    };
     ensureNotAborted(signal);
     if (start) count(start);
     else if (info.size) await file.truncate(0);
     if (start < size) {
       ensureNotAborted(signal);
-      const sftp = client.sftp;
       if (supportsParallelDownload(client)) {
-        // 主路径：并行 READ 分片（句柄成功/失败/取消全路径 close；迟到关闭吞掉）。
-        let handle;
-        try {
-          handle = await raceAbort(sftpOpen(sftp, remote, 'r'), signal);
-          await parallelDownloadChunks(sftp, {
-            handle, file, start, size, signal, count,
-            concurrency: spec.downloadReadConcurrency,
-          });
-        } finally {
-          if (handle) void Promise.resolve().then(() => sftpClose(sftp, handle)).catch(() => {});
-        }
+        // 主路径：并行 READ 分片（句柄已在 fstat 阶段打开或此处新建；取消/失败在外层 finally close）。
+        if (!handle) handle = await raceAbort(sftpOpen(sftp, remote, 'r'), signal);
+        await parallelDownloadChunks(sftp, {
+          handle, file, start, size, signal, count,
+          concurrency: spec.downloadReadConcurrency,
+        });
       } else {
         // 回退路径：底层无 open/read/close（fake client/异常环境）时保留既有单流实现。
         streamGuard = attachStreamErrorGuard(remoteStream(client, remote, start), 'download', spec.credential);
@@ -1351,16 +1383,19 @@ async function downloadToLocal(client, spec) {
       : start > 0 && start === size ? '，由已有临时文件收尾' : start > 0 ? `，续传自 ${formatSize(start)}` : '';
     return `已下载 ${remote} → ${local}（${size - start} 字节${note}）。`;
   } catch (err) {
-    await file.close().catch(() => {});
-    if (!resume) {
+    if (file) await file.close().catch(() => {});
+    // 仅当本次已成功打开临时文件（info 非空）才允许清理：openDownloadTemp 拒绝（已存在非续传
+    // 临时文件）与读取前失败时不得触碰既有 .part 或其他文件。
+    if (!resume && info) {
       try {
         checkTempFile(await lstat(temp), info);
         await unlink(temp);
-      } catch { /* 已被替换或清理 */ }
+      } catch { /* 已被替换或尚未创建临时文件 */ }
     }
     throw err;
   } finally {
     // 操作结果已定：迟到错误不再影响本次调用，交由兜底记录吞掉。
     streamGuard?.settle();
+    await closeHandle();
   }
 }
