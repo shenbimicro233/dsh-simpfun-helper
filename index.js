@@ -34,6 +34,7 @@ export const Config = Schema.object({
   sftpMaxConcurrentTransfers: Schema.number().default(TRANSFER_DEFAULTS.sftpMaxConcurrentTransfers).volatile().description('SFTP 并发连接上限（≥1，批量上传、下载和删除共享连接名额）'),
   sftpUploadWriteConcurrency: Schema.number().default(TRANSFER_DEFAULTS.sftpUploadWriteConcurrency).volatile().description('单个 SFTP 上传保持的并行 WRITE 请求数（默认 64；范围 1–256，影响单文件吞吐）'),
   sftpUploadChunkSizeBytes: Schema.number().default(TRANSFER_DEFAULTS.sftpUploadChunkSizeBytes).volatile().description('单个 SFTP 上传 WRITE 块大小（字节，默认 32768；范围 1024–1048576）'),
+  sftpReadMaxKB: Schema.number().default(TRANSFER_DEFAULTS.sftpReadMaxKB).volatile().description('SFTP read 单次读回上限（KB，默认 128；范围 1–1024，超出提示改用 download；行数上限固定 1000）'),
   localFileRoots: Schema.array(Schema.string()).default([]).volatile().description('受限模式下 SFTP 上传/下载允许的本地根目录（空=内置工作区/桌面/下载；Full access 不受插件目录限制；路径经 realpath 解析）'),
   docsOnlineBase: Schema.string().default(DEFAULT_DOCS_ONLINE_INDEX_URL).volatile().description('在线维基索引文档的完整 HTTPS URL（配置是什么就取什么，不自动改写；单页取其所在目录 llms.mdx；须 HTTPS、不含凭据）'),
 });

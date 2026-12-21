@@ -11,15 +11,16 @@ import { readSftpRecord, sftpKey, writeSftpRecord } from './credentials.js';
 import { normalizeResult } from './normalize.js';
 import { maskSecrets, safeGet, safeText } from './safe-text.js';
 import { classifySftpError, toToolError } from './errors.js';
-import { maskCredentialText, runSftpOperation } from './sftp-client.js';
+import { DEFAULT_READ_MAX_LINES, maskCredentialText, runSftpOperation } from './sftp-client.js';
 import { TRANSFER_DEFAULTS } from './transfer-settings.js';
 import { runSftpBatch } from './sftp-batch.js';
 import { assertInstanceId, sanitizeApprovalText } from './validate.js';
 import { permissionSourceText, resolveSandboxWritableRoots, resolveSimpfunPermissions } from './permissions.js';
 import { persistOperationGrant } from './permission-preferences.js';
 import { acquireInstanceLock, createTransferPool } from './transfer-pool.js';
+import { createSftpConnectionPool } from './connection-pool.js';
 import { probeJobs, startSftpBackgroundJob } from './sftp-jobs.js';
-import { parseBatch, planBatch, renderBatchQuestion, verifyPlannedSources } from './sftp-transfer.js';
+import { assertLocalSourcesExist, parseBatch, planBatch, renderBatchQuestion, verifyPlannedSources } from './sftp-transfer.js';
 
 /** SFTP 凭据缓存 TTL（默认 24 小时）。 */
 export const SFTP_TTL_MS = 24 * 3600 * 1000;
@@ -27,12 +28,23 @@ export const SFTP_TTL_MS = 24 * 3600 * 1000;
 /** 传输并发池：预设内共享（测试经 deps.sftpTransferPool 注入隔离实例）。 */
 let sharedTransferPool = null;
 
-/** 取传输并发池：deps 注入优先，否则模块级单例（默认上限 2）。 */
+/** 取传输并发池：deps 注入优先，否则模块级单例（初始上限取自共享默认值，每次请求再按配置快照同步）。 */
 function resolveTransferPool(deps) {
   const injected = deps && deps.sftpTransferPool;
   if (injected) return injected;
-  if (!sharedTransferPool) sharedTransferPool = createTransferPool(2);
+  if (!sharedTransferPool) sharedTransferPool = createTransferPool(TRANSFER_DEFAULTS.sftpMaxConcurrentTransfers);
   return sharedTransferPool;
+}
+
+/** SFTP 空闲连接池：预设内共享（测试经 deps.sftpConnectionPool 注入隔离实例）。 */
+let sharedConnectionPool = null;
+
+/** 取空闲连接池：deps 注入优先，否则模块级单例（上限由每次请求的快照同步）。 */
+function resolveConnectionPool(deps) {
+  const injected = deps && deps.sftpConnectionPool;
+  if (injected) return injected;
+  if (!sharedConnectionPool) sharedConnectionPool = createSftpConnectionPool();
+  return sharedConnectionPool;
 }
 
 /** 每次请求前读取并发上限快照，配置不可读时沿用当前上限。 */
@@ -57,11 +69,22 @@ function resolveUploadTuning(config) {
   }
 }
 
+/** read 字节上限配置快照（sftpReadMaxKB，1–1024 夹取；非法/不可读回默认 128）。 */
+function resolveReadMaxKB(config) {
+  try {
+    const value = Number(readVolatile(config && config.sftpReadMaxKB));
+    if (!Number.isFinite(value)) return TRANSFER_DEFAULTS.sftpReadMaxKB;
+    return Math.min(Math.max(Math.floor(value), 1), 1024);
+  } catch {
+    return TRANSFER_DEFAULTS.sftpReadMaxKB;
+  }
+}
+
 /** simpfun_sftp 支持的操作 id（免审批名单粒度为 sftp:<operation>）。 */
 export const SFTP_OPERATION_IDS = ['list', 'read', 'stat', 'write', 'edit', 'mkdir', 'delete', 'rename', 'chmod', 'upload', 'download', 'archive', 'unarchive'];
 
-/** 可写入持久授权名单的 sftp 操作 id：只读操作无审批门、传输只逐次授权、归档未实现，均不可持久豁免。 */
-export const SFTP_GRANTABLE_OPERATION_IDS = ['sftp:write', 'sftp:edit', 'sftp:mkdir', 'sftp:delete', 'sftp:rename', 'sftp:chmod'];
+/** 可写入持久授权名单的 sftp 操作 id：只读操作无审批门、传输只逐次授权、归档未实现，均不可持久豁免；chmod 平台不支持（已降级为能力提示）。 */
+export const SFTP_GRANTABLE_OPERATION_IDS = ['sftp:write', 'sftp:edit', 'sftp:mkdir', 'sftp:delete', 'sftp:rename'];
 
 /** write 的 content 上限（字符）。 */
 const WRITE_CONTENT_MAX_CHARS = 1048576;
@@ -171,12 +194,15 @@ async function fetchSftpCredential(ctx, config, deps, instanceId, signal) {
   }
 }
 
-/** 规范化远程路径：posix 风格折叠，拒绝 '..' 段与 NUL，空白 → '/'，'~' 前缀整体保留；非法输入返回 null。 */
-export function normalizeRemotePath(userPath) {
+/**
+ * 规范化远程路径：posix 风格折叠，拒绝 '..' 段与 NUL，空白 → '/'，'~' 前缀整体保留；非法输入返回 null。
+ * allowGlob=true 时放行 * ?（仅用于 list 只读浏览；变更类操作必须保持拒绝）。
+ */
+export function normalizeRemotePath(userPath, { allowGlob = false } = {}) {
   if (typeof userPath !== 'string') return null;
   if (userPath.includes('\u0000')) return null;
-  // 通配符拒绝：SFTP 客户端在服务端展开 * / ?，rm 等操作会波及审批所示路径之外的文件。
-  if (userPath.includes('*') || userPath.includes('?')) return null;
+  // 通配符默认拒绝：变更类操作（rm 等）会波及审批所示路径之外的文件。
+  if (!allowGlob && (userPath.includes('*') || userPath.includes('?'))) return null;
   const trimmed = userPath.trim();
   if (trimmed === '') return '/';
   const rawSegs = trimmed.split('/');
@@ -320,7 +346,10 @@ async function validateOperationArgs(operation, args) {
   if (['delete', 'upload', 'download'].includes(operation)) return parseBatch(operation, args, normalizeRemotePath);
   if (Object.hasOwn(args, 'items')) return { ok: false, message: `${operation} 不接受 items，请使用原有路径字段。` };
   const hasRemote = args.remotePath !== undefined && args.remotePath !== null;
-  const remote = hasRemote ? normalizeRemotePath(args.remotePath) : undefined;
+  // 通配符分级：仅 list（只读浏览）放行 * ?——实测 ssh2-sftp-client 的 stat/read 走单路径字面查找，
+  // 服务端不做 glob 展开，放行只会误导；变更类操作一律保持拒绝。
+  const allowGlob = operation === 'list';
+  const remote = hasRemote ? normalizeRemotePath(args.remotePath, { allowGlob }) : undefined;
   if (hasRemote && remote === null) {
     return { ok: false, message: `远程路径非法（含 ".." 段、空字节或通配符 *?）：${sanitizeApprovalText(maskSecrets(String(args.remotePath)), 200)}` };
   }
@@ -458,12 +487,12 @@ export async function executeSftpWork(ctx, config, deps, prepared, signal, hooks
 }
 
 async function executeLocked(ctx, config, deps, prepared, signal, hooks) {
-  const { operation, instanceId, check, credential, permissionNote, persistNote, audit, clientFactory, pool } = prepared;
+  const { operation, instanceId, check, credential, permissionNote, persistNote, audit, clientFactory, pool, connectionPool } = prepared;
   const { onProgress, onItem } = hooks;
   const uploadTuning = check.uploadTuning ?? {};
   const runWith = (cred, disableReadRetry = false) => check.batch
-    ? runSftpBatch({ ...check, instanceId, credential: cred, signal, clientFactory, pool, onProgress, onItem, ...uploadTuning })
-    : runSftpOperation({ ...check, operation, instanceId, credential: cred, signal, clientFactory, onProgress, disableReadRetry });
+    ? runSftpBatch({ ...check, instanceId, credential: cred, signal, clientFactory, pool, connectionPool, onProgress, onItem, ...uploadTuning })
+    : runSftpOperation({ ...check, operation, instanceId, credential: cred, signal, clientFactory, pool: connectionPool, onProgress, disableReadRetry });
   let usedCredential = credential;
   let result = await runWith(credential);
   if (result?.refused && !signal?.aborted) {
@@ -486,6 +515,7 @@ async function executeLocked(ctx, config, deps, prepared, signal, hooks) {
       return { ...result, ok: false, text: lines.join('\n') };
     }
     usedCredential = refreshed;
+    connectionPool?.invalidate(instanceId); // 凭据已轮换：作废同实例旧指纹的全部池内连接
     result = await runWith(refreshed, true);
     if (result && result.refused) {
       const lines = [
@@ -545,6 +575,101 @@ function resolveLocalRoots(cfg) {
   return configured.length ? configured : builtinLocalRoots();
 }
 
+/** 失败投影是否指向远端路径不存在（上游 ENOENT/无此文件语义）。 */
+function isNotFoundFailure(result) {
+  const failure = result && result.failure;
+  if (!failure) return false;
+  if (failure.upstreamCode === 2 || failure.upstreamCode === 4 || failure.upstreamCode === 'ENOENT') return true;
+  return /no such file|not exist|not found/i.test(failure.message || '');
+}
+
+/**
+ * 只读 SFTP 快捷执行路径（list/read/stat，免审批）：与 simpfun_sftp 共享凭据缓存、连接池与错误分类。
+ * list 返回 rawList 条目数组（名称已脱敏）；read 返回行窗口对象（{ lines, startLine, totalLines, reachedEnd, hitLineLimit }
+ * 或 oversize 建议）；stat 返回已渲染文本。任何真实失败经 toToolError 抛出安全 Error。
+ */
+export async function runSftpReadonly(ctx, config, deps, { operation, instanceId, remotePath, signal, offset, limit }) {
+  if (signal?.aborted) {
+    throw toToolError('SFTP 操作已取消（收到中止信号），未获取凭据。');
+  }
+  if (operation !== 'list' && operation !== 'read' && operation !== 'stat') {
+    throw toToolError(`runSftpReadonly 仅支持 list/read/stat，收到 ${JSON.stringify(operation)}`);
+  }
+  const id = assertInstanceId(instanceId);
+  if (!id) {
+    throw toToolError('instanceId 非法：实例 ID（serverid）只能是 1–16 位数字，可先用 simpfun_instances 查看。');
+  }
+  const remote = normalizeRemotePath(remotePath, { allowGlob: operation === 'list' });
+  if (remote === null) {
+    throw toToolError(`远程路径非法（含 ".." 段、空字节或通配符 *?）：${sanitizeApprovalText(maskSecrets(String(remotePath)), 200)}`);
+  }
+  const pool = resolveTransferPool(deps);
+  const connectionPool = resolveConnectionPool(deps);
+  applyTransferPoolMax(config, pool);
+  connectionPool.setMax(pool.getMax());
+  if (signal?.aborted) {
+    throw toToolError('SFTP 操作已取消（收到中止信号），未获取凭据。');
+  }
+  let credential = await getSftpCredential(ctx, config, deps, id, signal);
+  if (signal?.aborted) {
+    throw toToolError('SFTP 操作已取消（收到中止信号），未建立连接。');
+  }
+  if (!credential.ok) {
+    throw toToolError(renderSftpCredentialFailure(credential));
+  }
+  const spec = {
+    operation,
+    instanceId: id,
+    remote,
+    credential,
+    clientFactory: deps && deps.sftpClientFactory,
+    pool: connectionPool,
+    signal,
+  };
+  if (operation === 'list') spec.rawList = true; // 返回条目数组，由渲染层分页
+  if (operation === 'read') {
+    spec.window = {
+      offset: Number.isFinite(offset) && offset >= 1 ? Math.floor(offset) : 1,
+      limit: Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : DEFAULT_READ_MAX_LINES,
+      maxBytes: resolveReadMaxKB(config) * 1024,
+    };
+  }
+  let result = await runSftpOperation(spec);
+  if (result?.refused && !signal?.aborted) {
+    try { await ctx.credentials.deleteRecord(sftpKey(id)); } catch { /* 删除失败不阻断：继续重取 */ }
+    const refreshed = await getSftpCredential(ctx, config, deps, id, signal);
+    if (signal?.aborted) {
+      throw toToolError('SFTP 操作已取消（收到中止信号），未建立连接。');
+    }
+    if (!refreshed.ok) {
+      throw toToolError(renderSftpCredentialFailure(refreshed));
+    }
+    credential = refreshed;
+    connectionPool.invalidate(id);
+    result = await runSftpOperation({ ...spec, credential: refreshed, disableReadRetry: true });
+    if (result?.refused) {
+      throw toToolError('连接被拒绝：已强制刷新凭据并重试一次仍失败。可能是实例未开机、端口未放行或平台已轮换凭据，请稍后重试或到简幻欢官方面板确认。');
+    }
+  }
+  if (!result.ok) {
+    if (operation === 'read' && isNotFoundFailure(result)) {
+      throw toToolError(maskSecrets(maskCredentialText(`文件不存在：${remote}`, credential)));
+    }
+    throw toToolError(result.message || 'SFTP 操作失败。');
+  }
+  if (operation === 'read') return result.text;
+  if (operation === 'list') {
+    const entries = Array.isArray(result.text) ? result.text : [];
+    for (const entry of entries) {
+      if (entry && typeof entry.name === 'string') {
+        entry.name = maskSecrets(maskCredentialText(entry.name, credential));
+      }
+    }
+    return entries;
+  }
+  return result.text;
+}
+
 /**
  * 执行一次 simpfun_sftp 调用：先校验请求，再按当前 DSH 会话权限选择直通或受限路径。
  * 下载在授权和本地可写范围验证完成前不创建目录、不连接 SFTP。
@@ -568,6 +693,11 @@ export async function executeSftp(ctx, config, deps, args, exec = {}, options = 
   if (operation === 'archive' || operation === 'unarchive') {
     return '当前版本暂不支持 archive/unarchive（归档需要单独的压缩方案）；可改用 upload/download 传输文件清单。';
   }
+  // chmod 降级：平台 SFTP 不支持（FileZilla 中同样不可用）。在审批门与凭据读取之前直接返回能力提示，
+  // 不弹审批、不取凭据、不建连接；枚举与校验逻辑保留以兼容旧会话 schema 与已配置的免审批键。
+  if (operation === 'chmod') {
+    return '平台 SFTP 不支持 chmod（FileZilla 中同样不可用）；权限与字符集问题请用 simpfun_action fix_permission_and_charset。';
+  }
 
   const isLocalTransfer = operation === 'upload' || operation === 'download';
   const state = await authState(ctx);
@@ -575,8 +705,11 @@ export async function executeSftp(ctx, config, deps, args, exec = {}, options = 
   const permissions = resolveSimpfunPermissions(ctx, exec, { includeSandbox: true });
   const fullAccess = permissions.fullAccess;
   const pool = resolveTransferPool(deps);
+  const connectionPool = resolveConnectionPool(deps);
   applyTransferPoolMax(config, pool);
+  connectionPool.setMax(pool.getMax()); // 连接池容量与传输并发上限保持同步
   check.transferLimit = pool.getMax();
+  check.readMaxBytes = resolveReadMaxKB(config) * 1024;
   check.uploadTuning = operation === 'upload' ? resolveUploadTuning(config) : {};
   if (check.inputs) {
     const plan = await prepareBatch(operation, check, config, permissions, exec.signal);
@@ -622,14 +755,22 @@ export async function executeSftp(ctx, config, deps, args, exec = {}, options = 
     if (decision === 'always') persistNote = await persistSftpAutoApproval(ctx, operationId);
   }
 
-  if (operation === 'upload' && !fullAccess) {
-    const verified = await verifyPlannedSources(check.batch.files, exec.signal);
+  if (operation === 'upload') {
     if (exec.signal?.aborted) return 'SFTP 操作已取消，未获取凭据。';
-    if (!verified.unchanged.length) {
-      const note = check.batch.directories.length
-        ? '批准后源目录内容已全部变化，未传输任何文件（远程零写入）'
-        : '源文件在确认后发生变化（路径或大小与批准内容不一致）；未执行';
-      return `${note}。共 ${verified.changed.length} 项均未开始，请重新确认。`;
+    if (fullAccess) {
+      // Full access 无审批等待窗口，仍在批次执行前逐项复核本地源存在且为常规文件
+      // （只查存在性，不做大小/身份比对——那是受限审批后核对语义）。
+      const sources = await assertLocalSourcesExist(check.batch.files, exec.signal);
+      if (!sources.ok) return sources.message;
+    } else {
+      const verified = await verifyPlannedSources(check.batch.files, exec.signal);
+      if (exec.signal?.aborted) return 'SFTP 操作已取消，未获取凭据。';
+      if (!verified.unchanged.length) {
+        const note = check.batch.directories.length
+          ? '批准后源目录内容已全部变化，未传输任何文件（远程零写入）'
+          : '源文件在确认后发生变化（路径或大小与批准内容不一致）；未执行';
+        return `${note}。共 ${verified.changed.length} 项均未开始，请重新确认。`;
+      }
     }
   }
   if (operation === 'download') {
@@ -669,6 +810,7 @@ export async function executeSftp(ctx, config, deps, args, exec = {}, options = 
   const audit = `已执行操作：sftp:${operation}（${batchLabel}实例 ${instanceId}）`;
   const prepared = {
     pool,
+    connectionPool,
     operation,
     instanceId,
     check,
@@ -679,7 +821,12 @@ export async function executeSftp(ctx, config, deps, args, exec = {}, options = 
     audit,
   };
 
-  const wantBackground = !args || args.background !== false;
+  // background 默认策略：仅批量传输类（upload/download/delete）默认转后台；其余操作默认同步。
+  // background:false 恒强制同步；background:true 在任何操作上显式转后台（尊重模型显式要求）。
+  const BATCH_OPERATIONS = new Set(['upload', 'download', 'delete']);
+  const wantBackground = BATCH_OPERATIONS.has(operation)
+    ? !args || args.background !== false
+    : args?.background === true;
   let degradeNote = '';
   if (wantBackground) {
     const jobs = probeJobs(ctx);
@@ -696,7 +843,7 @@ export async function executeSftp(ctx, config, deps, args, exec = {}, options = 
         }),
       }, exec);
       if (started.ok) {
-        return `SFTP 操作已转入后台：任务 ${started.jobId}（可用 job_output 读取、job_list 查看、job_kill 取消；完成时自动通知）。`;
+        return `SFTP 操作已转入后台：任务 ${started.jobId}（可用 job_output 读取、job_list 查看、job_kill 取消；完成时自动通知。）（本工具不接收 job_id；查询结果请用 job_output。）`;
       }
       degradeNote = '后台任务服务不可用，已同步执行。\n';
     }

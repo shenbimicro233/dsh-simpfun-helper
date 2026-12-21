@@ -22,6 +22,7 @@ import { registerSftpTools } from './tools/sftp.js';
 import { registerTerminalTools } from './tools/terminal.js';
 import { registerTasksTools } from './tools/tasks.js';
 import { registerScheduleTools } from './tools/schedule.js';
+import { runSftpReadonly } from './src/sftp-gateway.js';
 
 /**
  * 注入的服务：simpfunCore 由内核发布，其余为工具执行所需（设置/凭据）；approval
@@ -42,6 +43,8 @@ export async function apply(ctx) {
     throw new Error('[simpfun-agent/preset-tools] simpfunCore 服务桥缺失（内核未激活或被改动）');
   }
   const { config, deps } = core;
+  // file_list/file_read 与 simpfun_sftp 共用只读执行路径（凭据缓存/连接池/错误分类）。
+  const sftpReadonlyDeps = { ...deps, sftpReadonlyRunner: runSftpReadonly };
 
   // 登录/登出只在侧栏账号卡手动操作；这里仅注册状态查询工具。
   registerStatusTools(ctx, config, deps);
@@ -53,8 +56,8 @@ export async function apply(ctx) {
   registerAccountTool(ctx, config, deps);
   registerInstancesTool(ctx, config, deps);
   registerInstanceTool(ctx, config, deps);
-  registerFileListTool(ctx, config, deps);
-  registerFileReadTool(ctx, config, deps);
+  registerFileListTool(ctx, config, sftpReadonlyDeps);
+  registerFileReadTool(ctx, config, sftpReadonlyDeps);
   registerPropertiesTool(ctx, config, deps);
   registerOnecmdMenuTool(ctx, config, deps);
 

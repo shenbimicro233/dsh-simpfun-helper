@@ -20,13 +20,13 @@ export async function registerSftpTools(ctx, config, deps) {
       'For upload, download or delete, combine all targets with the same instance, operation, and authorization scope in one items array. Even a single target requires items. Never mix in top-level paths. Avoid duplicate or overlapping targets.',
       'upload accepts files and recursive directories together, preserving relative paths. It can overwrite files but does not change owner or mode. If permissions or garbled filenames are already a problem, run simpfun_action fix_permission_and_charset.',
       'download takes individual files only. delete permanently removes exact regular files or empty directories only. No recursion, links, root or home directory deletion.',
-      'Batches share sftpMaxConcurrentTransfers slots (default 2) and may queue. Deletes run exclusively per instance. Items can finish out of order or partially succeed without rollback. Check unknown results remotely before retrying. Avoid concurrent transfers to the same path.',
+      'Batches share sftpMaxConcurrentTransfers slots (default 4) and may queue. Deletes run exclusively per instance. Items can finish out of order or partially succeed without rollback. Check unknown results remotely before retrying. Avoid concurrent transfers to the same path.',
       'With resume, uploads append missing bytes, skip equal sizes without changing permissions, and reject larger remote files. Downloads continue .simpsftp.part, finalize equal sizes, restart oversized parts and keep partial data on failure. Byte offsets do not verify matching prefixes.',
-      'Other operations use remotePath without items. list, read (32 KiB, 200 lines) and stat need no approval. write overwrites text, edit replaces literals, mkdir creates directories, rename moves paths and chmod changes mode. archive and unarchive are unsupported.',
+      'Other operations use remotePath without items. list, read (128 KiB, 1000 lines; byte limit adjustable via sftpReadMaxKB) and stat need no approval. write overwrites text, edit replaces literals, mkdir creates directories and rename moves paths. chmod is not supported by the platform SFTP (it is unavailable in FileZilla too); use simpfun_action fix_permission_and_charset for permission or charset issues. archive and unarchive are unsupported.',
       'Ordinary Full access (danger-full-access + never, excluding auto) bypasses plugin grants, roots, prompts and transfer quotas. Input, login, credentials and file/server checks still apply. Other sessions follow DSH policy. never cannot prompt.',
       'Restricted transfers and multi-item deletes require one approval per batch before job creation. Persistent sftp:<operation> grants can cover other changes, without storing paths. Transfers enforce sftpBatchMaxFiles and sftpBatchMaxMB across the batch.',
       'Uploads outside localFileRoots need one-time approval bound to sources, sizes, instance and targets. New or changed files and unlisted links are skipped. Restricted downloads disclose overwrites, require both localFileRoots and DSH write access, and check sizes before and during transfer. Each download replaces its destination only on success.',
-      'Connection or authentication refusal may trigger one credential refresh before work begins. Background jobs return an ID and notify on completion. Use job_output for progress and results, job_list to list jobs and job_kill to cancel.',
+      'Connection or authentication refusal may trigger one credential refresh before work begins. Read-only and single-path operations run synchronously by default; only upload, download and delete run as background jobs by default (background:false forces synchronous waiting). Background jobs return an ID and notify on completion. Use job_output for progress and results, job_list to list jobs and job_kill to cancel; never pass the job ID back into this tool.',
     ].join('\n'),
     parameters: {
       operation: {
@@ -57,7 +57,7 @@ export async function registerSftpTools(ctx, config, deps) {
       oldString: { type: 'string', description: 'Nonempty literal to edit, unique by default, up to 1,048,576 characters.' },
       newString: { type: 'string', description: 'Literal replacement for edit, up to 1,048,576 characters. Empty or omitted deletes the match.' },
       replaceAll: { type: 'boolean', description: 'Replace all literal matches for edit (default false).' },
-      background: { type: 'boolean', description: 'Run as a DSH job by default. Set false to wait for text output. Falls back to synchronous execution if jobs are unavailable.' },
+      background: { type: 'boolean', description: 'Only upload, download and delete run as DSH jobs by default; every other operation runs synchronously and returns text directly. Set false to always wait for text output, or true to explicitly run as a background job. Falls back to synchronous execution if jobs are unavailable.' },
       resume: { type: 'boolean', description: 'Resume the entire upload or download batch by byte offset (default false). Ignored otherwise.' },
     },
     output: {

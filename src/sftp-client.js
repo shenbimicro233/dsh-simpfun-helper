@@ -13,12 +13,12 @@ import { reportFailure } from './error-boundaries.js';
 import { maskCredentialText as maskCredentialTextSafe, maskSecrets, safeGet, safeText } from './safe-text.js';
 import { recordSftpEvent } from './diagnostics.js';
 
-/** 输出文本上限（字节字符数），超限截断并附提示。 */
-export const SFTP_OUTPUT_LIMIT = 4096;
+/** 输出文本上限（字节字符数），超限截断并附提示（与 runTool limit 16384 对齐）。 */
+export const SFTP_OUTPUT_LIMIT = 16384;
 
-/** read 读回内存上限：32KB / 200 行（超限提示改用 download）。 */
-export const DEFAULT_READ_MAX_BYTES = 32 * 1024;
-export const DEFAULT_READ_MAX_LINES = 200;
+/** read 读回内存上限：128KB / 1000 行（超限提示改用 download；KB 值可经 sftpReadMaxKB 配置调整）。 */
+export const DEFAULT_READ_MAX_BYTES = 128 * 1024;
+export const DEFAULT_READ_MAX_LINES = 1000;
 
 /** list 单次展示条目上限。 */
 export const DEFAULT_LIST_LIMIT = 200;
@@ -57,6 +57,8 @@ export function buildConnectOptions(credential) {
     port: Number.isFinite(port) && port > 0 ? port : 22,
     username: credential.user_name,
     password: credential.password,
+    keepaliveInterval: 30000, // SSH keepalive 间隔 30s
+    keepaliveCountMax: 3, // keepalive 连续 3 次无响应判死
   };
 }
 
@@ -124,7 +126,7 @@ export function maskCredentialText(text, credential) {
 /** 有界脱敏文本（超过上限截断并附提示）。 */
 function boundText(text) {
   if (text.length <= SFTP_OUTPUT_LIMIT) return text;
-  return text.slice(0, SFTP_OUTPUT_LIMIT) + '\n（输出已截断至 4KB）';
+  return text.slice(0, SFTP_OUTPUT_LIMIT) + `\n（输出已截断至 ${Math.round(SFTP_OUTPUT_LIMIT / 1024)}KB）`;
 }
 
 function isDirectoryEntry(entry) {
@@ -386,16 +388,89 @@ async function readRemoteFile(client, remote, readMaxBytes, readMaxLines, creden
       chunks.push(part);
     }
     if (oversize) {
-      return `远程文件 ${remote} 超过读取上限（>32KB）：请改用 download 操作保存到本地路径查看。`;
+      return `远程文件 ${remote} 超过读取上限（>${formatSize(readMaxBytes)}）：请改用 download 操作保存到本地路径查看。`;
     }
     const content = Buffer.concat(chunks).toString('utf8');
-    // 行数统计：split 末尾若因行尾换行产生空段，不计入行数（200 行文本文件不应误判超限）。
+    // 行数统计：split 末尾若因行尾换行产生空段，不计入行数（1000 行文本文件不应误判超限）。
     let lineCount = content.split(/\r?\n/).length;
     if (content.endsWith('\n')) lineCount -= 1;
     if (lineCount > readMaxLines) {
       return `远程文件 ${remote} 超过读取上限（当前 ${lineCount} 行，上限 ${readMaxLines} 行）：请改用 download 操作保存到本地路径查看。`;
     }
     return `远程文件 ${remote} 内容：\n${maskSecrets(content)}`;
+  })();
+  // race 两个输入都已挂处理器：流错误会同时进入 consume 与兜底，不会悬挂。
+  try { return await Promise.race([consume, guard.failed]); }
+  finally { guard.settle(); }
+}
+
+/**
+ * 流式读取远程文件的行窗口：跳过前 offset-1 行，收满 limit 行或超过 maxBytes 即断流销毁，不拉全量。
+ * 流自然结束时 totalLines 为全文件行数；断流销毁后不再统计总行数。
+ * 返回 { lines, startLine, totalLines, reachedEnd, hitLineLimit }；超 maxBytes 返回 oversize 建议文案。
+ */
+export async function readRemoteFileWindow(client, remote, { offset = 1, limit = DEFAULT_READ_MAX_LINES, maxBytes = DEFAULT_READ_MAX_BYTES, credential } = {}) {
+  const startLine = Number.isFinite(offset) && offset >= 1 ? Math.floor(offset) : 1;
+  const lineLimit = Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : DEFAULT_READ_MAX_LINES;
+  const guard = attachStreamErrorGuard(remoteStream(client, remote), 'read', credential);
+  let stream;
+  try { stream = await Promise.race([guard.opened, guard.failed]); }
+  catch (error) { guard.settle(); throw error; }
+  const consume = (async () => {
+    const lines = [];
+    let pending = null;
+    let totalBytes = 0;
+    let currentLine = 0;
+    let reachedEnd = false;
+    let hitLineLimit = false;
+    let oversize = false;
+    for await (const chunk of stream) {
+      const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += part.length;
+      if (totalBytes > maxBytes) {
+        oversize = true;
+        if (typeof stream.destroy === 'function') stream.destroy();
+        break;
+      }
+      const buf = pending ? Buffer.concat([pending, part]) : part;
+      let start = 0;
+      for (;;) {
+        const idx = buf.indexOf(0x0a, start);
+        if (idx < 0) {
+          pending = buf.subarray(start);
+          break;
+        }
+        let end = idx;
+        if (end > start && buf[end - 1] === 0x0d) end -= 1;
+        const text = buf.subarray(start, end).toString('utf8');
+        start = idx + 1;
+        currentLine += 1;
+        if (currentLine >= startLine) {
+          lines.push(maskSecrets(maskCredentialText(text, credential)));
+          if (lines.length >= lineLimit) {
+            hitLineLimit = true;
+            if (typeof stream.destroy === 'function') stream.destroy();
+            break;
+          }
+        }
+      }
+      if (oversize || hitLineLimit) break;
+    }
+    if (oversize) {
+      return {
+        ok: true,
+        oversize: true,
+        message: maskSecrets(maskCredentialText(`远程文件 ${remote} 超过读取上限（>${formatSize(maxBytes)}）：请改用 download 操作保存到本地路径查看。`, credential)),
+      };
+    }
+    if (!hitLineLimit) {
+      if (pending && pending.length) {
+        currentLine += 1;
+        if (currentLine >= startLine) lines.push(maskSecrets(maskCredentialText(pending.toString('utf8'), credential)));
+      }
+      reachedEnd = true;
+    }
+    return { ok: true, oversize: false, lines, startLine, totalLines: reachedEnd ? currentLine : null, reachedEnd, hitLineLimit };
   })();
   // race 两个输入都已挂处理器：流错误会同时进入 consume 与兜底，不会悬挂。
   try { return await Promise.race([consume, guard.failed]); }
@@ -630,6 +705,7 @@ export async function runClientOperation(client, spec) {
   ensureNotAborted(spec.signal);
   try {
     const text = await executeClientOperation(client, spec);
+    if (typeof text !== 'string') return text; // 结构化结果（read 行窗口/rawList 条目）由调用方渲染
     return boundText(maskSecrets(maskCredentialText(text, spec.credential)));
   } catch (err) {
     throw operationError(err);
@@ -639,10 +715,14 @@ export async function runClientOperation(client, spec) {
 async function executeClientOperation(client, spec) {
   const { operation, remote, toRemote, local, content, sizeMB, mode, oldString, newString, replaceAll } = spec;
   switch (operation) {
-    case 'list':
-      return formatListing(remote, await client.list(remote), spec.listLimit ?? DEFAULT_LIST_LIMIT);
+    case 'list': {
+      const entries = await client.list(remote);
+      return spec.rawList ? entries : formatListing(remote, entries, spec.listLimit ?? DEFAULT_LIST_LIMIT);
+    }
     case 'read':
-      return readRemoteFile(client, remote, spec.readMaxBytes ?? DEFAULT_READ_MAX_BYTES, spec.readMaxLines ?? DEFAULT_READ_MAX_LINES, spec.credential);
+      return spec.window
+        ? readRemoteFileWindow(client, remote, { ...spec.window, credential: spec.credential })
+        : readRemoteFile(client, remote, spec.readMaxBytes ?? DEFAULT_READ_MAX_BYTES, spec.readMaxLines ?? DEFAULT_READ_MAX_LINES, spec.credential);
     case 'stat':
       return formatStat(remote, await client.stat(remote));
     case 'edit': {
@@ -818,15 +898,23 @@ async function executeClientOperation(client, spec) {
   }
 }
 
-/** 执行一次 SFTP 操作：连接 → 单操作 → 恒定关闭；失败结果已脱敏且有界（refused/aborted 标记由网关消费）。 */
+/** 执行一次 SFTP 操作：连接 → 单操作 → 归还/关闭；失败结果已脱敏且有界（refused/aborted 标记由网关消费）。 */
 async function runSftpOperationOnce(spec) {
   const clientFactory = spec.clientFactory ?? defaultClientFactory;
+  const connectionPool = spec.pool; // 可选空闲连接池：注入后复用/归还连接，未注入保持每次新建
   let client;
+  let handle = null; // 池句柄 { release, discard }；成功路径归还，失败路径按分类处置
   let connected = false;
   try {
     ensureNotAborted(spec.signal);
-    client = clientFactory();
-    await raceAbort(client.connect(buildConnectOptions(spec.credential)), spec.signal);
+    if (connectionPool) {
+      // 仅当调用方显式注入工厂时覆盖池创建时的工厂（未注入时由池自行决定）。
+      handle = await connectionPool.acquire(spec.instanceId, spec.credential, spec.signal, spec.clientFactory);
+      client = handle.client;
+    } else {
+      client = clientFactory();
+      await raceAbort(client.connect(buildConnectOptions(spec.credential)), spec.signal);
+    }
     connected = true;
     const work = runClientOperation(client, spec);
     const text = ['list', 'read', 'stat'].includes(spec.operation) ? await raceAbort(work, spec.signal) : await work;
@@ -841,12 +929,21 @@ async function runSftpOperationOnce(spec) {
     const category = unknown ? 'unknown' : aborted ? 'aborted' : refused ? 'refused' : classified.category;
     const failure = { ...classified, aborted, refused, category, code: `SIMPFUN_SFTP_${category === 'internal' ? 'FAILED' : category.toUpperCase()}`, message: detail };
     const facts = { failure, disconnected: failure.disconnected, ...(aborted && { aborted }), ...(unknown && { unknown }), ...(refused && { refused }) };
+    if (handle) {
+      // 失败连接处置：aborted/unknown/disconnected 永不回池直接关闭；明确业务失败归还但优先回收。
+      if (unknown || aborted || failure.disconnected) handle.discard();
+      else handle.release(false);
+      handle = null;
+      client = null; // 已处置：finally 不再重复关闭
+    }
     if (unknown) return { ok: false, ...facts, message: `SFTP 操作结果未知，请先核对远端：${detail}` };
     if (aborted) return { ok: false, ...facts, message: 'SFTP 操作已取消（收到中止信号），未完成。' };
     if (refused) return { ok: false, ...facts, message: `SFTP 连接被拒绝或认证失败：${detail}` };
     return { ok: false, ...facts, message: `SFTP 操作失败：${detail}` };
   } finally {
-    await closeClient(client);
+    // 成功路径归还（挂空闲回收计时）；失败路径已在 catch 处置；acquire 未发生/失败时按非池语义关闭。
+    if (handle) handle.release(true);
+    else await closeClient(client);
   }
 }
 
@@ -999,7 +1096,6 @@ async function downloadToLocal(client, spec) {
     } catch (cause) {
       throw new Error(`远程文件 ${remote} 实际传输 ${formatSize(total)} 超过受限传输配额，已中止，本地目标未被改动。`, { cause });
     }
-    if (total > size) throw new Error(`远程文件 ${remote} 大小超过预检值，已中止，本地目标未被改动。`);
     spec.onBytes?.(total);
     progress?.line(`下载 ${formatSize(total)}/${formatSize(size)}`);
   };
@@ -1026,7 +1122,9 @@ async function downloadToLocal(client, spec) {
     await recheck();
     const completed = await lstat(temp);
     checkTempFile(completed, info);
-    if (total !== size || completed.size !== size) throw new Error(`远程文件 ${remote} 下载大小校验失败，未替换目标。`);
+    // 完整性校验：本地收到的字节必须全部落盘（completed.size 不可能超过 total——临时文件经 checkTempFile 防替换）。
+    // 活跃文件（如持续写入的日志）允许下载到流 EOF 时 total 大于预检值；但流提前结束（total < size）仍是传输不完整，必须失败。
+    if (completed.size !== total || total < size) throw new Error(`远程文件 ${remote} 下载大小校验失败，未替换目标。`);
     ensureNotAborted(signal);
     await rename(temp, local);
     progress?.line(`下载 ${formatSize(size)}/${formatSize(size)}`, true);

@@ -69,9 +69,9 @@ async function checkUploadRoots(client, directories, signal) {
   }
 }
 
-/** 首个名额可排队，附加连接只使用当下空闲名额。 */
-async function connectWorkers(spec, clients) {
-  const { pool, concurrency, signal, credential, clientFactory = defaultClientFactory } = spec;
+/** 首个名额可排队，附加连接只使用当下空闲名额；接池时优先取池内同实例空闲连接。 */
+async function connectWorkers(spec, clients, handles) {
+  const { pool, concurrency, signal, credential, clientFactory = defaultClientFactory, connectionPool } = spec;
   if (pool.activeCount() >= pool.getMax()) spec.onProgress?.(`等待并发槽位（${pool.activeCount()}/${pool.getMax()} 使用中）…`);
   await pool.acquire(signal);
   let count = 1;
@@ -79,16 +79,25 @@ async function connectWorkers(spec, clients) {
   const errors = [];
   await Promise.all(Array.from({ length: count }, async () => {
     let client;
+    let handle = null;
     try {
       if (signal?.aborted) throw signal.reason;
-      client = clientFactory();
-      await raceAbort(client.connect(buildConnectOptions(credential)), signal);
+      if (connectionPool) {
+        // 仅当调用方显式注入工厂时覆盖池创建时的工厂（未注入时由池自行决定）。
+        handle = await connectionPool.acquire(spec.instanceId, credential, signal, spec.clientFactory);
+        client = handle.client;
+      } else {
+        client = clientFactory();
+        await raceAbort(client.connect(buildConnectOptions(credential)), signal);
+      }
       clients.push(client);
+      handles.push(handle);
       spec.metrics.open++;
       spec.metrics.peak = Math.max(spec.metrics.peak, spec.metrics.open);
     } catch (err) {
       errors.push(err);
-      await closeClient(client);
+      if (handle) handle.discard();
+      else await closeClient(client);
       pool.release();
     }
   }));
@@ -102,6 +111,7 @@ export async function runSftpBatch(spec) {
   const startedAt = Date.now();
   spec.metrics = { open: 0, peak: 0 };
   const clients = [];
+  const handles = [];
   const disconnected = new Set();
   const items = files.map(file => ({ remote: file.remote, local: file.local, rel: file.rel, bytes: file.bytes, status: 'not-started' }));
   const changedSources = [];
@@ -228,7 +238,7 @@ export async function runSftpBatch(spec) {
     }
   }
   try {
-    const errors = await connectWorkers({ ...spec, onProgress: line => emit(onProgress, line) }, clients);
+    const errors = await connectWorkers({ ...spec, onProgress: line => emit(onProgress, line) }, clients, handles);
     for (const error of errors) remember(error);
     if (!clients.length && !signal?.aborted) {
       facts.refused = errors.some(err => REFUSED_RE.test(safeText(err, { limit: 4000 })));
@@ -241,8 +251,18 @@ export async function runSftpBatch(spec) {
     remember(err);
     if (!signal?.aborted) message = safe(err).slice(0, 300);
   } finally {
-    await Promise.all(clients.map(async client => {
-      try { await closeClient(client); } finally { spec.metrics.open--; pool.release(); }
+    await Promise.all(clients.map(async (client, index) => {
+      const handle = handles[index];
+      const healthy = !disconnected.has(client) && !(signal?.aborted === true);
+      try {
+        if (handle) {
+          // 接池路径：健康连接归还；断连/取消连接丢弃关闭。
+          if (healthy) handle.release(true);
+          else handle.discard();
+        } else {
+          await closeClient(client);
+        }
+      } finally { spec.metrics.open--; pool.release(); }
     }));
     progress(true);
   }

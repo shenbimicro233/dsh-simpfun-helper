@@ -196,23 +196,80 @@ export function renderInstances(list, { max = 50 } = {}) {
   return [header, ...rows].join('\n');
 }
 
-/** 渲染目录文件列表：目录行不带大小与内容类型，文件行带大小/内容类型/修改时间。 */
-export function renderFileList(list, { max = 100 } = {}) {
+/** SFTP 列表渲染默认分页上限（与 sftp-client 的 DEFAULT_LIST_LIMIT 保持一致；工具层夹取后传入）。 */
+const RENDER_LIST_DEFAULT_LIMIT = 200;
+
+/** 条目修改时间：modifyTime（毫秒）→ ISO；兼容 modified_at 字符串形态。 */
+function formatEntryMtime(entry) {
+  const ms = entry && (entry.modifyTime ?? entry.mtime);
+  if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) return new Date(ms).toISOString();
+  if (typeof entry?.modified_at === 'string' && entry.modified_at !== '') return entry.modified_at;
+  return null;
+}
+
+/** 渲染 SFTP readdir 条目列表：类型/大小/修改时间（无内容类型列）；offset 起始索引 + limit 分页。 */
+export function renderFileList(list, { offset = 0, limit = RENDER_LIST_DEFAULT_LIMIT } = {}) {
   if (!Array.isArray(list)) return '未获取到文件列表（服务端返回为空）。';
-  if (list.length === 0) return '目录为空。';
-  const header = `共 ${list.length} 项${list.length > max ? `（仅显示前 ${max} 项）` : ''}：`;
+  const entries = list.filter((entry) => entry !== null && typeof entry === 'object');
+  if (entries.length === 0) return '目录为空。';
+  const start = Number.isFinite(offset) && offset >= 0 ? Math.floor(offset) : 0;
+  const pageLimit = Number.isFinite(limit) && limit >= 1 ? Math.min(Math.floor(limit), RENDER_LIST_DEFAULT_LIMIT) : RENDER_LIST_DEFAULT_LIMIT;
+  if (start >= entries.length) {
+    return `共 ${entries.length} 项；请求从第 ${start + 1} 项起超出范围（offset 从 0 起，可用 offset 翻页）。`;
+  }
+  const page = entries.slice(start, start + pageLimit);
+  const note = start > 0 || page.length < entries.length
+    ? `（第 ${start + 1}–${start + page.length} 项；可用 offset 翻页）` : '';
   const rows = [];
-  for (const entry of list.slice(0, max)) {
-    if (entry === null || typeof entry !== 'object') continue;
+  for (const entry of page) {
     const name = entry.name != null ? String(entry.name) : '（未命名）';
-    const isDir = entry.file === false;
-    const segs = [name, `类型: ${isDir ? '目录' : '文件'}`];
+    const isDir = entry.file === false || entry.type === 'd' || entry.isDirectory === true;
+    const isLink = entry.type === 'l' || entry.isSymbolicLink === true;
+    const typeLabel = isDir ? '目录' : isLink ? '符号链接' : '文件';
+    const segs = [name, `类型: ${typeLabel}`];
     if (!isDir && entry.size != null) segs.push(`大小: ${formatBytes(entry.size)}`);
-    if (!isDir && entry.mime != null && String(entry.mime) !== '') segs.push(`内容类型: ${entry.mime}`);
-    if (entry.modified_at != null) segs.push(`修改: ${entry.modified_at}`);
+    const mtime = formatEntryMtime(entry);
+    if (mtime) segs.push(`修改: ${mtime}`);
     rows.push('- ' + segs.join('｜'));
   }
-  return [header, ...rows].join('\n');
+  return [`共 ${entries.length} 项${note}：`, ...rows].join('\n');
+}
+
+/**
+ * 渲染 SFTP 流式行窗口（readRemoteFileWindow 产物）：绝对行号 + 字符上限 + 上下余行提示。
+ * reachedEnd 时 totalLines 为全文件行数（下方余行精确）；hitLineLimit 表示断流后下方行数未知。
+ */
+export function renderFileWindow(lines, { startLine = 1, limit = WINDOW_DEFAULT_LIMIT, maxChars = WINDOW_MAX_CHARS, totalLines = null, reachedEnd = false, hitLineLimit = false } = {}) {
+  if (!Array.isArray(lines) || lines.length === 0) {
+    if (reachedEnd && Number.isFinite(totalLines)) {
+      return `（请求第 ${startLine} 行起超出文件末尾：文件共 ${totalLines} 行）`;
+    }
+    return `（请求第 ${startLine} 行起未读到内容；可能已超出文件末尾，可调小 offset 重试）`;
+  }
+  const out = [];
+  let used = 0;
+  let last = startLine - 1;
+  let capped = false;
+  for (const raw of lines) {
+    last += 1;
+    const rendered = `${last}: ${typeof raw === 'string' ? raw : String(raw)}`;
+    used += rendered.length;
+    if (used > maxChars) {
+      capped = true;
+      break;
+    }
+    out.push(rendered);
+  }
+  if (capped) out.push(`…（内容较长，已按 ${maxChars} 字符上限截断）`);
+  if (hitLineLimit) {
+    out.push(`…（文件较长，已读取到第 ${last} 行；可能还有更多行，可增大 offset 查看）`);
+  } else if (reachedEnd && Number.isFinite(totalLines) && totalLines > last) {
+    out.push(`…（共 ${totalLines} 行，下方还有 ${totalLines - last} 行；可增大 offset/limit 查看剩余行）`);
+  }
+  if (startLine > 1) {
+    out.push(`…（上方还有 ${startLine - 1} 行；可调小 offset 查看上文）`);
+  }
+  return out.join('\n');
 }
 
 /** unix 秒 → 'YYYY-MM-DD HH:mm:ss UTC'；非有限数返回 null。 */

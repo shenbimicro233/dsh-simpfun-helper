@@ -15,10 +15,10 @@ export const TRANSFER_WALK_CAP = 20000;
 export const SFTP_MAX_ITEMS = 1000;
 
 /** 审批卡/结果文本中逐项显示的条数上限（超出以计数行说明）。 */
-export const TRANSFER_ITEM_PREVIEW_LIMIT = 8;
+export const TRANSFER_ITEM_PREVIEW_LIMIT = 20;
 
 /** 结果渲染的逐项行数上限。 */
-export const TRANSFER_RESULT_LINE_LIMIT = 20;
+export const TRANSFER_RESULT_LINE_LIMIT = 50;
 
 /** 远程目标拼接：把清单相对路径挂到远程目标目录下（'~' 前缀整体保留）。 */
 export function joinRemotePath(remoteTarget, rel) {
@@ -148,6 +148,26 @@ export async function verifyPlannedSources(files, signal) {
     else unchanged.push(file);
   }
   return { unchanged, changed };
+}
+
+/**
+ * 执行前本地源存在性预检（Full access 直通路径用）：逐项 lstat 只查存在与常规文件，
+ * 不做大小/身份一致性比对（那是受限会话审批后核对语义）。失败报 items[N] 并对齐受限路径文案。
+ */
+export async function assertLocalSourcesExist(files, signal) {
+  for (const file of Array.isArray(files) ? files : []) {
+    if (signal?.aborted) return { ok: false, message: 'SFTP 操作已取消。' };
+    let info;
+    try {
+      info = await lstat(file.abs);
+    } catch {
+      info = null;
+    }
+    if (!info || !info.isFile() || info.isSymbolicLink()) {
+      return { ok: false, message: `items[${file.index}] 本地文件不存在：${sanitizeApprovalText(maskSecrets(String(file.abs)), 200)}` };
+    }
+  }
+  return { ok: true };
 }
 
 /**

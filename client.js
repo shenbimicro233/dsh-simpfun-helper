@@ -120,6 +120,7 @@ window.__ModuleLoader__.load({
       fSftpMaxConcurrentTransfers: '并发传输上限',
       fSftpBatchMaxFiles: '单批文件数上限',
       fSftpBatchMaxMB: '单批大小上限（MB）',
+      fSftpReadMaxKB: '读回内容上限（KB）',
       fSftpUploadWriteConcurrency: '单文件并行写入数',
       fSftpUploadChunkSizeBytes: '单文件写入块大小（字节）',
       fLocalFileRoots: '本地文件根目录（逗号分隔）',
@@ -144,7 +145,8 @@ window.__ModuleLoader__.load({
       hAutoApprovedOperations: '选择对应操作项。',
       hSftpBatchMaxFiles: '受限模式下单次批量传输允许处理的文件数量上限（单文件计为一项，超出在预检阶段拒绝且远程零写入）；Full access 不受此插件门槛限制。',
       hSftpBatchMaxMB: '受限模式下单次批量传输允许处理的总大小上限，单位为 MB（单文件同样受限，超出在预检阶段拒绝；下载按远端大小预检并逐字节计数）；Full access 不受此插件门槛限制。',
-      hSftpMaxConcurrentTransfers: 'SFTP 同时使用的连接数上限，默认 2，最小 1。上传、下载、删除会在批内复用连接，名额用尽时排队等待。',
+      hSftpMaxConcurrentTransfers: 'SFTP 同时使用的连接数上限，默认 4，最小 1。上传、下载、删除会在批内复用连接，名额用尽时排队等待。',
+      hSftpReadMaxKB: 'SFTP read 单次读回内容的大小上限，单位 KB，范围 1–1024（默认 128）。超出会提示改用 download 操作；行数上限固定 1000。',
       hSftpUploadWriteConcurrency: '单个上传文件保持的并行 SFTP WRITE 请求数，范围 1–256（默认 64）。提高可改善高延迟网络吞吐，过高可能被远端限制。',
       hSftpUploadChunkSizeBytes: '单个 SFTP WRITE 块大小，单位字节，范围 1024–1048576（默认 32768）。部分 SFTP 服务对非默认块大小兼容性较差，失败时会回退串行模式。',
       hLocalFileRoots: '受限模式下上传/下载允许访问的本地目录，逗号分隔；留空使用内置工作区、桌面和下载目录。目录外的文件/目录仍可经一次性授权卡上传（仅授权本次，不写入名单）。Full access 不受这些插件目录限制。',
@@ -724,7 +726,7 @@ window.__ModuleLoader__.load({
 
     /** 免审批操作 id 目录（须与宿主 src/actions.js 与 src/sftp-gateway.js 同步，test/client.test.js 校验）。 */
     const ACTION_GRANT_IDS = ['power', 'traffic_mode', 'set_main_port', 'rename_instance', 'backup_create', 'schedule_create', 'schedule_delete', 'cancel_task', 'reset_sftp_password', 'fix_permission_and_charset'];
-    const SFTP_GRANT_IDS = ['sftp:write', 'sftp:edit', 'sftp:mkdir', 'sftp:delete', 'sftp:rename', 'sftp:chmod'];
+    const SFTP_GRANT_IDS = ['sftp:write', 'sftp:edit', 'sftp:mkdir', 'sftp:delete', 'sftp:rename'];
     const GRANT_CATALOG = [
       { key: 'gActionOps', ids: ACTION_GRANT_IDS },
       { key: 'gSftpOps', ids: SFTP_GRANT_IDS },
@@ -746,7 +748,6 @@ window.__ModuleLoader__.load({
       'sftp:mkdir': '创建远程目录',
       'sftp:delete': '删除单个远程文件或空目录',
       'sftp:rename': '重命名远程文件',
-      'sftp:chmod': '修改远程权限',
     };
 
     /** 配置字段定义（顺序即表单顺序）。 */
@@ -755,9 +756,10 @@ window.__ModuleLoader__.load({
       { key: 'requestTimeoutMs', label: 'fRequestTimeoutMs', help: 'hRequestTimeoutMs', kind: 'number', panel: 'settings' },
       { key: 'checkIntervalMs', label: 'fCheckIntervalMs', help: 'hCheckIntervalMs', kind: 'number', panel: 'settings' },
       { key: 'autoApprovedOperations', label: 'fAutoApprovedOperations', help: 'hAutoApprovedOperations', kind: 'multi', panel: 'settings' },
-      { key: 'sftpMaxConcurrentTransfers', label: 'fSftpMaxConcurrentTransfers', help: 'hSftpMaxConcurrentTransfers', kind: 'number', default: 2, min: 1, panel: 'transfer' },
+      { key: 'sftpMaxConcurrentTransfers', label: 'fSftpMaxConcurrentTransfers', help: 'hSftpMaxConcurrentTransfers', kind: 'number', default: 4, min: 1, panel: 'transfer' },
       { key: 'sftpBatchMaxFiles', label: 'fSftpBatchMaxFiles', help: 'hSftpBatchMaxFiles', kind: 'number', min: 1, default: 50, panel: 'transfer' },
       { key: 'sftpBatchMaxMB', label: 'fSftpBatchMaxMB', help: 'hSftpBatchMaxMB', kind: 'number', min: 1, default: 256, panel: 'transfer' },
+      { key: 'sftpReadMaxKB', label: 'fSftpReadMaxKB', help: 'hSftpReadMaxKB', kind: 'number', default: 128, min: 1, max: 1024, panel: 'transfer' },
       { key: 'sftpUploadWriteConcurrency', label: 'fSftpUploadWriteConcurrency', help: 'hSftpUploadWriteConcurrency', kind: 'number', default: 64, min: 1, max: 256, panel: 'transfer' },
       { key: 'sftpUploadChunkSizeBytes', label: 'fSftpUploadChunkSizeBytes', help: 'hSftpUploadChunkSizeBytes', kind: 'number', default: 32768, min: 1024, max: 1048576, valueUnit: 'KiB', panel: 'transfer' },
       { key: 'localFileRoots', label: 'fLocalFileRoots', help: 'hLocalFileRoots', kind: 'list', panel: 'transfer' },
