@@ -56,7 +56,7 @@ export async function buildUploadPreview({ rootAbs, remoteTarget, normalizeRemot
       if (signal?.aborted) return '上传预览已取消。';
       visited += 1;
       if (visited > remaining) {
-        return `本地目录内容超过预览上限（>${TRANSFER_WALK_CAP} 项）：请缩小目录范围后再批量上传。`;
+        return `本地目录内容超过预览上限（>${remaining} 项）：请缩小目录范围后再批量上传。`;
       }
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
@@ -246,6 +246,11 @@ export function parseBatch(operation, args, normalizeRemote) {
   return { ok: true, inputs, resume: args.resume === true };
 }
 
+/** 目录下载展开清单的相对路径防御校验（remoteWalk 已挡控制字符/反斜杠，此处兜底注入清单的形态）。 */
+function expandedRelInvalid(rel) {
+  return !rel || rel.includes('\\') || rel.split('/').includes('..') || rel.startsWith('/') || /[\x00-\x1f\x7f]/.test(rel);
+}
+
 /** 已解析的文件目标和临时文件不得互为父子或指向同一位置。 */
 function destinationConflict(operation, files) {
   const local = operation === 'download';
@@ -282,12 +287,18 @@ async function validateDestination(file, roots, nativeRoots) {
   }
 }
 
-/** 展开目录并绑定每项来源和目标，执行期只使用批准时生成的清单。 */
-export async function planBatch(operation, check, { roots, nativeRoots, quota, normalizeRemote, signal }) {
+/** 展开目录并绑定每项来源和目标，执行期只使用批准时生成的清单。
+ * remoteExpansion：网关在审批前远程 readdir 的目录项展开结果（Map<输入索引, [{rel, size}]>）；
+ * remoteSkipped：展开阶段已排除的符号链接/非常规文件（如实报告，不静默丢弃）；
+ * walkCap：目录展开上限快照（sftpWalkCap 单源；缺失回退 TRANSFER_WALK_CAP）。 */
+export async function planBatch(operation, check, { roots, nativeRoots, quota, normalizeRemote, remoteExpansion, remoteSkipped, walkCap, signal }) {
+  const cap = Number.isSafeInteger(walkCap) && walkCap >= 1 ? walkCap : TRANSFER_WALK_CAP;
+  const expansion = remoteExpansion instanceof Map ? remoteExpansion : null;
   const files = [];
   const directories = [];
-  const skipped = [];
+  const skipped = Array.isArray(remoteSkipped) ? [...remoteSkipped] : [];
   let totalBytes = 0;
+  let expandedBytes = 0;
   let visited = 0;
   let outsideRoots = false;
   for (const [index, input] of check.inputs.entries()) {
@@ -299,6 +310,60 @@ export async function planBatch(operation, check, { roots, nativeRoots, quota, n
       continue;
     }
     const upload = operation === 'upload';
+    const expanded = operation === 'download' && expansion ? expansion.get(index) : undefined;
+    if (expanded) {
+      // 目录项（远程已展开为文件清单）：本地根允许不存在（执行期逐文件创建父目录），
+      // 相对路径镜像映射（joinRemotePath 的本地对偶）；每个文件的目标与覆盖披露逐项绑定。
+      const target = await resolveLocalPath(local, { allowDirectory: true });
+      if (!target.ok) return error(target.message);
+      if (target.exists && !target.isDirectory) return error('下载目标已存在且不是目录，不能作为目录下载根。');
+      if (roots) {
+        const allowed = await checkLocalPath(target.resolved, roots, { allowDirectory: true });
+        if (!allowed.ok) return error(allowed.message);
+        if (pathKey(allowed.resolved) !== pathKey(target.resolved)) return error('本地路径已变化。');
+      }
+      if (nativeRoots) {
+        const native = await checkLocalPath(target.resolved, nativeRoots, { allowDirectory: true });
+        if (!native.ok || pathKey(native.resolved) !== pathKey(target.resolved)) {
+          return error(`DSH workspace-write 不允许写入该下载目标。${native.message ?? ''}`);
+        }
+      }
+      directories.push({ rootAbs: target.resolved, remoteRoot: remote, localRoot: target.resolved });
+      for (const entry of expanded) {
+        if (signal?.aborted) return invalid('SFTP 操作已取消。');
+        const rel = String((entry && entry.rel) ?? '');
+        if (expandedRelInvalid(rel)) return error('目录展开清单含非法相对路径。');
+        const size = entry && entry.size;
+        const localPath = join(target.resolved, rel);
+        let exists = false;
+        let sizeBytes;
+        try {
+          const info = await lstat(localPath);
+          exists = true;
+          sizeBytes = info.size;
+        } catch {
+          // 本地目标不存在：将创建
+        }
+        const file = {
+          index,
+          rel,
+          root: remote,
+          remote: joinRemotePath(remote, rel),
+          requested: localPath,
+          local: localPath,
+          bytes: Number.isSafeInteger(size) && size >= 0 ? size : 0,
+          overwrite: { exists, sizeBytes },
+        };
+        file.validateLocalWrite = () => validateDestination(file, roots, nativeRoots);
+        files.push(file);
+        expandedBytes += file.bytes;
+      }
+      if (expanded.length === 0) {
+        const note = skipped.length ? `（另有 ${skipped.length} 项符号链接/非常规文件未计入）` : '';
+        return error(`远程目录中没有可下载的普通文件${note}；操作未执行。`);
+      }
+      continue;
+    }
     const options = { mustExist: upload, allowDirectory: upload, rejectDirectory: !upload };
     const target = await resolveLocalPath(local, options);
     if (!target.ok) return error(target.message);
@@ -320,7 +385,7 @@ export async function planBatch(operation, check, { roots, nativeRoots, quota, n
       file.validateLocalWrite = () => validateDestination(file, roots, nativeRoots);
       files.push(file);
     } else if (target.isDirectory) {
-      const preview = await buildUploadPreview({ rootAbs: target.resolved, remoteTarget: remote, normalizeRemote, remaining: TRANSFER_WALK_CAP - visited, signal });
+      const preview = await buildUploadPreview({ rootAbs: target.resolved, remoteTarget: remote, normalizeRemote, remaining: cap - visited, signal });
       if (!preview.ok) return error(preview.message);
       visited += preview.visited;
       directories.push({ rootAbs: target.resolved, remoteRoot: remote, known: new Set(preview.files.map(f => f.rel)) });
@@ -329,7 +394,7 @@ export async function planBatch(operation, check, { roots, nativeRoots, quota, n
       totalBytes += preview.totalBytes;
     } else {
       if (remote === '/' || /^~[^/]*$/.test(remote)) return error('文件上传目标不能是根目录或家目录。');
-      if (++visited > TRANSFER_WALK_CAP) return error(`整批超过预览上限 ${TRANSFER_WALK_CAP} 项。`);
+      if (++visited > cap) return error(`整批超过预览上限 ${cap} 项。`);
       let info;
       try { info = await lstat(target.resolved); } catch { return error('无法读取上传源文件。'); }
       if (!info.isFile() || info.size !== target.sizeBytes) return error('上传源文件已变化。');
@@ -340,11 +405,15 @@ export async function planBatch(operation, check, { roots, nativeRoots, quota, n
   const conflict = destinationConflict(operation, files);
   if (conflict !== null) return invalid(`items[${conflict}] 目标重复或与其他路径冲突，操作未执行。`);
   if (quota) {
-    const result = assertTransferQuota({ count: files.length, totalBytes, ...quota });
+    // 目录下载的 MB 预检使用展开清单的 readdir 字节（执行期 preflight 再按远端 stat 兜底），
+    // 文件项保持现状（字节由执行期 preflight 统计，不在此重复计入以免执行期双重累计）。
+    const quotaBytes = operation === 'download' ? expandedBytes : totalBytes;
+    const result = assertTransferQuota({ count: files.length, totalBytes: quotaBytes, ...quota });
     if (!result.ok) return result;
   }
   const batch = Object.freeze({
     operation, files: Object.freeze(files.map(Object.freeze)), directories, skipped, totalBytes, outsideRoots,
+    walkBytes: expandedBytes,
     maxBytes: quota && operation === 'download' ? quota.maxMB * 1048576 : undefined,
   });
   return { ok: true, batch };
@@ -373,11 +442,13 @@ const clean = (text, limit = 200) => sanitizeApprovalText(maskSecrets(String(tex
 
 /** 仅展示本批已绑定的目标及风险。 */
 export function renderBatchQuestion({ preview, instanceId, concurrency, resume }) {
-  const { operation, files, totalBytes, skipped, directories, outsideRoots } = preview;
+  const { operation, files, totalBytes, skipped, directories, outsideRoots, walkBytes } = preview;
   const singleDir = directories.length === 1 && files.every(file => file.root);
-  const lines = [singleDir
-    ? `批量上传目录：实例 ${instanceId}，本地 ${clean(directories[0].rootAbs)} → 远程 ${clean(directories[0].remoteRoot)}（含子目录，共 ${files.length} 个文件 / 总计 ${formatBytes(totalBytes)}）`
-    : `批量${names[operation]}：实例 ${instanceId}，共 ${files.length} 项${operation === 'upload' ? ` / 总计 ${formatBytes(totalBytes)}` : ''}`];
+  const lines = [singleDir && operation === 'download'
+    ? `批量下载目录：实例 ${instanceId}，远程 ${clean(directories[0].remoteRoot)} → 本地 ${clean(directories[0].localRoot ?? directories[0].rootAbs)}（含子目录，共 ${files.length} 个文件 / 总计 ${formatBytes(walkBytes ?? totalBytes)}）`
+    : singleDir
+      ? `批量上传目录：实例 ${instanceId}，本地 ${clean(directories[0].rootAbs)} → 远程 ${clean(directories[0].remoteRoot)}（含子目录，共 ${files.length} 个文件 / 总计 ${formatBytes(totalBytes)}）`
+      : `批量${names[operation]}：实例 ${instanceId}，共 ${files.length} 项${operation === 'upload' ? ` / 总计 ${formatBytes(totalBytes)}` : ''}`];
   for (const file of files.slice(0, TRANSFER_ITEM_PREVIEW_LIMIT)) {
     const remote = clean(file.remote);
     if (operation === 'delete') lines.push(remote);
@@ -418,9 +489,9 @@ export function renderBatchOutcome({ items, preview, aborted, changedSources, un
     `执行结果：${status}（完成 ${counts.done} / ${items.length} 项${aborted ? '，已中止' : ''}）。`,
   ];
   if (message) lines.push(clean(message, 400));
-  if (counts.failed || counts['not-started']) lines.push('核对失败和未开始项后可单独重新提交。');
+  if (counts.failed || counts['not-started']) lines.push('核对失败和未开始项后可单独重新提交；中断后也可重新提交同一清单并 resume:true 恢复：已完成项按大小跳过，未完成项从 .simpsftp.part 断点续传。');
   if (counts.unknown) lines.push('结果未知的项目请先核对远端，切勿直接重试。');
-  if (aborted) lines.push('传输中收到取消信号：剩余文件未开始，已完成项保持不变。');
+  if (aborted) lines.push('传输中收到取消信号：剩余文件未开始，已完成项保持不变。重新提交同一清单并 resume:true 即可恢复：已完成项按大小跳过，未完成项从 .simpsftp.part 断点续传。');
   if (changedSources?.length) lines.push(`确认后变化未传输 ${changedSources.length} 项。`);
   if (unconfirmed?.rels.length) lines.push(`清单外新增未传输 ${unconfirmed.rels.length} 项（须重新确认）：${clean(unconfirmed.rels.slice(0, 8).join('、'))}`);
   if (unconfirmed?.ok === false) lines.push('清单外新增项检查失败，清单外内容未被传输。');

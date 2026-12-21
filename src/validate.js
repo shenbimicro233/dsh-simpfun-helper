@@ -122,6 +122,7 @@ export async function resolveLocalPath(localPath, options = {}) {
     result.sizeBytes = info.size;
     if (mustExist) result.sizeMB = info.size / 1048576;
   }
+  if (info && info.isDirectory()) result.isDirectory = true;
   return result;
 }
 

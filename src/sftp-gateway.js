@@ -11,16 +11,22 @@ import { readSftpRecord, sftpKey, writeSftpRecord } from './credentials.js';
 import { normalizeResult } from './normalize.js';
 import { maskSecrets, safeGet, safeText } from './safe-text.js';
 import { classifySftpError, toToolError } from './errors.js';
-import { DEFAULT_READ_MAX_LINES, maskCredentialText, runSftpOperation } from './sftp-client.js';
+import { recordSftpEvent } from './diagnostics.js';
+import {
+  DEFAULT_READ_MAX_LINES, buildConnectOptions, closeClient, defaultClientFactory, ensureNotAborted,
+  maskCredentialText, operationError, raceAbort, remoteType, remoteWalk, runSftpOperation,
+} from './sftp-client.js';
 import { TRANSFER_DEFAULTS } from './transfer-settings.js';
 import { runSftpBatch } from './sftp-batch.js';
-import { assertInstanceId, sanitizeApprovalText } from './validate.js';
+import { assertInstanceId, checkLocalPath, sanitizeApprovalText } from './validate.js';
 import { permissionSourceText, resolveSandboxWritableRoots, resolveSimpfunPermissions } from './permissions.js';
 import { persistOperationGrant } from './permission-preferences.js';
 import { acquireInstanceLock, createTransferPool } from './transfer-pool.js';
 import { createSftpConnectionPool } from './connection-pool.js';
 import { probeJobs, startSftpBackgroundJob } from './sftp-jobs.js';
-import { assertLocalSourcesExist, parseBatch, planBatch, renderBatchQuestion, verifyPlannedSources } from './sftp-transfer.js';
+import {
+  TRANSFER_WALK_CAP, assertLocalSourcesExist, parseBatch, planBatch, renderBatchQuestion, verifyPlannedSources,
+} from './sftp-transfer.js';
 
 /** SFTP 凭据缓存 TTL（默认 24 小时）。 */
 export const SFTP_TTL_MS = 24 * 3600 * 1000;
@@ -322,11 +328,33 @@ function resolveTransferQuota(config) {
   return { ok: true, maxFiles, maxMB };
 }
 
-/** 统一收集本次授权适用的根目录与配额。 */
-async function prepareBatch(operation, check, config, permissions, signal) {
-  const options = { signal, normalizeRemote: normalizeRemotePath };
+/** 目录展开上限快照（sftpWalkCap，1–1000000 夹取；缺失/非法回退 TRANSFER_WALK_CAP 保持向后兼容）。 */
+function resolveWalkCap(config) {
+  try {
+    const value = Number(readVolatile(config && config.sftpWalkCap));
+    if (!Number.isFinite(value)) return TRANSFER_WALK_CAP;
+    return Math.min(Math.max(Math.floor(value), 1), 1000000);
+  } catch {
+    return TRANSFER_WALK_CAP;
+  }
+}
+
+/**
+ * 受限传输的授权输入准备（审批策略/沙箱/本地白名单/额度形态的拒绝性检查）。
+ * 必须在远程目录展开（免审批只读 stat/readdir）之前完成，使本地与策略问题零凭据零连接即拒绝；
+ * download 目标在此做宽松本地白名单预检（只查根归属，不判文件/目录形态——形态由 planBatch 精确复核）。
+ */
+async function prepareTransferOptions(operation, check, config, permissions, signal) {
+  const options = { normalizeRemote: normalizeRemotePath };
   if (!permissions.fullAccess && operation !== 'delete') {
     if (operation === 'download') {
+      // 下载逐次授权，不聚合免审批——审批策略先行 fail closed（零凭据零连接）。
+      if (permissions.approvalPolicy === 'never') {
+        return { ok: false, message: '当前 DSH 会话审批策略为 never，且没有适用的 SFTP 操作授权；操作未执行。' };
+      }
+      if (permissions.approvalPolicy !== 'ask') {
+        return { ok: false, message: '无法确认当前 DSH 会话审批策略；SFTP 操作未执行。' };
+      }
       const sandbox = permissions.sandboxPolicy;
       if (!sandbox) return { ok: false, message: '无法确认当前 DSH 本地文件策略，不能证明下载目标可写；下载未执行。' };
       if (sandbox.mode === 'read-only') return { ok: false, message: '当前 DSH 会话为 read-only：下载需要修改本地文件，操作未执行。' };
@@ -346,8 +374,125 @@ async function prepareBatch(operation, check, config, permissions, signal) {
     if (!options.roots) return { ok: false, message: '本地传输目录配置格式无效；操作未执行。' };
     options.quota = resolveTransferQuota(config);
     if (!options.quota.ok) return options.quota;
+    if (operation === 'download') {
+      for (const [index, input] of check.inputs.entries()) {
+        if (signal?.aborted) return { ok: false, message: 'SFTP 操作已取消。' };
+        if (options.roots) {
+          const allowed = await checkLocalPath(input.local, options.roots, {});
+          if (!allowed.ok) return { ok: false, message: `items[${index}] ${allowed.message}` };
+        }
+        if (options.nativeRoots) {
+          const native = await checkLocalPath(input.local, options.nativeRoots, {});
+          if (!native.ok) {
+            return { ok: false, message: `items[${index}] DSH workspace-write 不允许写入该下载目标。${native.message ?? ''}` };
+          }
+        }
+      }
+    }
   }
-  return planBatch(operation, check, options);
+  return { ok: true, options };
+}
+
+/**
+ * 审批前对 download 清单做远程目录判定与展开（免审批只读，与 list/stat 同级）：
+ * 每项一次 client.stat 判目录（失败 ENOENT 报「文件不存在」）；目录项经同一池连接跑 remoteWalk。
+ * 展开失败/取消不自动重试（免凭据刷新重试语义），直接返回错误文案让模型重试；
+ * 连接被拒时删除凭据缓存，使下次重试重新获取凭据。返回 { ok, expansion, skipped } 或 { ok:false, message }。
+ */
+async function expandRemoteDownloadItems({ ctx, instanceId, check, credential, signal, connectionPool, clientFactory, walkCap }) {
+  const expansion = new Map();
+  const skipped = [];
+  let handle = null;
+  let client;
+  let failureClass = null; // 'aborted' | 'unknown' | 'disconnected' | 'business'
+  /** 展开失败进入诊断环形缓冲（安全白名单字段，与操作层同一脱敏口径）。 */
+  const noteFailure = (err) => {
+    try {
+      const failure = classifySftpError(err);
+      recordSftpEvent({
+        operation: 'download（目录展开）',
+        instanceId,
+        outcome: failure.aborted ? 'aborted' : failure.refused ? 'refused' : failure.unknown ? 'unknown' : 'failed',
+        durationMs: null,
+        errorClass: failure.disconnected ? 'disconnect' : failure.refused ? 'refused' : failure.aborted ? 'aborted' : 'other',
+        message: maskSecrets(maskCredentialText(safeText(err, { limit: 160 }), credential)),
+        code: failure.code,
+        aborted: failure.aborted, unknown: failure.unknown,
+        disconnected: failure.disconnected, refused: failure.refused,
+      });
+    } catch {
+      // 诊断失败不影响结果
+    }
+  };
+  const renderFailure = (index, err, remote) => {
+    if (err?.aborted || signal?.aborted) return { ok: false, aborted: true, message: 'SFTP 操作已取消（收到中止信号），未建立连接。' };
+    const code = err && err.code;
+    const notFound = code === 2 || code === 4 || code === 'ENOENT'
+      || /no such file|not exist|not found/i.test(String(err?.message || ''));
+    if (notFound) {
+      return { ok: false, message: `items[${index}] 文件不存在：${sanitizeApprovalText(maskSecrets(maskCredentialText(remote, credential)), 200)}；操作未执行。` };
+    }
+    if (err instanceof Error && /目录树超过展开上限/.test(err.message)) {
+      return { ok: false, message: `items[${index}] ${err.message} 操作未执行。` };
+    }
+    const failure = classifySftpError(err);
+    return { ok: false, message: `items[${index}] 远程目录展开失败：${maskSecrets(maskCredentialText(failure.message, credential)).slice(0, 200)}；操作未执行，请稍后重试。` };
+  };
+  try {
+    if (connectionPool) {
+      handle = await connectionPool.acquire(instanceId, credential, signal, clientFactory);
+      client = handle.client;
+    } else {
+      client = clientFactory ? clientFactory() : defaultClientFactory();
+      await raceAbort(client.connect(buildConnectOptions(credential)), signal);
+    }
+    for (const [index, input] of check.inputs.entries()) {
+      ensureNotAborted(signal);
+      let info;
+      try {
+        info = await raceAbort(client.stat(input.remote), signal);
+      } catch (cause) {
+        const err = operationError(cause);
+        const failure = classifySftpError(err);
+        failureClass = failure.aborted ? 'aborted' : failure.unknown ? 'unknown' : failure.disconnected ? 'disconnected' : 'business';
+        if (failure.refused && !failure.aborted) {
+          try { await ctx.credentials.deleteRecord(sftpKey(instanceId)); } catch { /* 删除失败不阻断报错 */ }
+        }
+        noteFailure(err);
+        return renderFailure(index, err, input.remote);
+      }
+      if (remoteType(info) !== 'directory') continue; // 文件项走现有路径
+      try {
+        const walk = await remoteWalk(client, input.remote, { cap: walkCap, signal });
+        expansion.set(index, walk.files);
+        skipped.push(...walk.skipped);
+      } catch (cause) {
+        const err = cause instanceof Error && /目录树超过展开上限|的列表不可读|远程名称非法/.test(cause.message) ? cause : operationError(cause);
+        const failure = classifySftpError(err);
+        failureClass = failure.aborted ? 'aborted' : failure.unknown ? 'unknown' : failure.disconnected ? 'disconnected' : 'business';
+        noteFailure(err);
+        return renderFailure(index, err, input.remote);
+      }
+    }
+    return { ok: true, expansion, skipped };
+  } catch (err) {
+    const failure = classifySftpError(err);
+    failureClass = failure.aborted ? 'aborted' : failure.unknown ? 'unknown' : failure.disconnected ? 'disconnected' : 'business';
+    if (failure.refused && !failure.aborted) {
+      try { await ctx.credentials.deleteRecord(sftpKey(instanceId)); } catch { /* 删除失败不阻断报错 */ }
+    }
+    noteFailure(err);
+    if (failure.aborted || signal?.aborted) return { ok: false, aborted: true, message: 'SFTP 操作已取消（收到中止信号），未建立连接。' };
+    return { ok: false, message: `远程目录展开连接失败：${maskSecrets(maskCredentialText(failure.message, credential)).slice(0, 200)}；操作未执行，请稍后重试。` };
+  } finally {
+    if (handle) {
+      if (failureClass === null) handle.release(true);
+      else if (failureClass === 'aborted' || failureClass === 'unknown' || failureClass === 'disconnected') handle.discard();
+      else handle.release(false);
+    } else {
+      await closeClient(client);
+    }
+  }
 }
 
 /** 按操作校验并规范化参数（审批前完成——绝不先审批后失败）。 */
@@ -721,8 +866,33 @@ export async function executeSftp(ctx, config, deps, args, exec = {}, options = 
   check.readMaxBytes = resolveReadMaxKB(config) * 1024;
   check.uploadTuning = operation === 'upload' ? resolveUploadTuning(config) : {};
   check.downloadReadConcurrency = operation === 'download' ? resolveDownloadReadConcurrency(config) : undefined;
+  const walkCap = resolveWalkCap(config);
   if (check.inputs) {
-    const plan = await prepareBatch(operation, check, config, permissions, exec.signal);
+    // 拒绝性授权检查先行（零凭据零连接），再做审批前的免审批只读目录展开，最后本地清单规划。
+    const prepared = await prepareTransferOptions(operation, check, config, permissions, exec.signal);
+    if (!prepared.ok) return prepared.message;
+    let remoteExpansion;
+    let remoteSkipped;
+    if (operation === 'download') {
+      if (exec.signal?.aborted) return 'SFTP 操作已取消（收到中止信号），未获取凭据。';
+      const expandCredential = await getSftpCredential(ctx, config, deps, instanceId, exec.signal);
+      if (exec.signal?.aborted) return 'SFTP 操作已取消（收到中止信号），未建立连接。';
+      if (!expandCredential.ok) return renderSftpCredentialFailure(expandCredential);
+      const expanded = await expandRemoteDownloadItems({
+        ctx,
+        instanceId,
+        check,
+        credential: expandCredential,
+        signal: exec.signal,
+        connectionPool,
+        clientFactory: deps && deps.sftpClientFactory,
+        walkCap,
+      });
+      if (!expanded.ok) return expanded.message;
+      remoteExpansion = expanded.expansion;
+      remoteSkipped = expanded.skipped;
+    }
+    const plan = await planBatch(operation, check, { ...prepared.options, remoteExpansion, remoteSkipped, walkCap, signal: exec.signal });
     if (!plan.ok) return plan.message;
     check.batch = plan.batch;
     check.concurrency = Math.min(pool.getMax(), check.batch.files.length);

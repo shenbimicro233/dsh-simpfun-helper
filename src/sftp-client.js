@@ -71,7 +71,8 @@ export function buildConnectOptions(credential) {
   };
 }
 
-function ensureNotAborted(signal) {
+/** 供网关在免审批只读展开段复用的取消检查（与操作层同一语义）。 */
+export function ensureNotAborted(signal) {
   if (signal && signal.aborted) {
     const err = new Error('SFTP 操作已取消（收到中止信号）');
     err.aborted = true;
@@ -152,8 +153,8 @@ function statFlag(info, flag) {
   return value === true;
 }
 
-/** 只接受类型明确且互斥的普通文件和目录。 */
-function remoteType(info) {
+/** 只接受类型明确且互斥的普通文件和目录（网关判定下载项是否为远程目录时复用）。 */
+export function remoteType(info) {
   const invalid = ['isSymbolicLink', 'isSocket', 'isFIFO', 'isBlockDevice', 'isCharacterDevice'];
   if (invalid.some((flag) => statFlag(info, flag))) return null;
   const file = statFlag(info, 'isFile');
@@ -202,6 +203,75 @@ export async function statDownloadSize(client, remote) {
   if (remoteType(info) !== 'file') throw new Error(`下载仅支持普通文件：${remote}`);
   if (!Number.isSafeInteger(info.size) || info.size < 0) throw new Error(`远程文件大小非法：${remote}`);
   return info.size;
+}
+
+/** list 原始条目的形态判定：兼容 ssh2-sftp-client 的 type 字符串与布尔/方法形态。 */
+function walkEntryType(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const type = typeof entry.type === 'string' ? entry.type : undefined;
+  const flag = (name) => (typeof entry[name] === 'function' ? entry[name]() : entry[name]) === true;
+  if (flag('isDirectory') || type === 'd' || type === 'directory') return 'directory';
+  if (flag('isSymbolicLink') || type === 'l' || type === 'symlink' || type === 'link') return 'symlink';
+  if (flag('isFile') || type === '-' || type === 'file') return 'file';
+  return null;
+}
+
+/**
+ * 远程目录树 BFS 展开（免审批只读 readdir，与 list/stat 同级）：每目录一次 client.list 往返，
+ * 不做并发遍历。目录项继续入队；普通文件收集为 { rel, size }；符号链接与非常规文件记为跳过项
+ * （不跟随、不静默丢弃）。条目数超过 cap 直接拒绝；signal 触发即刻取消。
+ * 返回 { files, skipped }；连接生命周期由调用方管理。
+ */
+export async function remoteWalk(client, remoteDir, { cap, signal } = {}) {
+  if (!Number.isSafeInteger(cap) || cap < 1) {
+    throw new Error('目录树展开上限无效：sftpWalkCap 需 ≥1。');
+  }
+  const files = [];
+  const skipped = [];
+  const queue = [{ abs: remoteDir, rel: '' }];
+  let head = 0;
+  let visited = 0;
+  while (head < queue.length) {
+    ensureNotAborted(signal);
+    const { abs, rel } = queue[head++];
+    let entries;
+    try {
+      entries = await raceAbort(client.list(abs), signal);
+    } catch (err) {
+      throw operationError(err);
+    }
+    if (!Array.isArray(entries)) throw new Error(`远程目录 ${abs} 的列表不可读（服务端未返回条目）。`);
+    for (const entry of entries) {
+      ensureNotAborted(signal);
+      visited += 1;
+      if (visited > cap) {
+        throw new Error(`目录树超过展开上限（>${cap} 项）：请缩小目录范围。`);
+      }
+      const name = String((entry && entry.name) ?? '');
+      const child = rel ? `${rel}/${name}` : name;
+      // 反斜杠与控制字符会让本地/远程拼接逃逸出展开根或污染审批卡，直接拒绝（对齐上传清单校验）。
+      if (!name || name === '.' || name === '..' || name.includes('/') || /[\x00-\x1f\x7f\\]/.test(name)) {
+        throw new Error(`清单项 ${child} 的远程名称非法（空名、"." 或 ".." 段、反斜杠或控制字符）；请改名后重试。`);
+      }
+      const kind = walkEntryType(entry);
+      if (kind === 'directory') {
+        const base = abs.endsWith('/') ? abs.slice(0, -1) : abs;
+        queue.push({ abs: `${base}/${name}`, rel: child });
+        continue;
+      }
+      if (kind === 'symlink') {
+        skipped.push({ rel: child, note: '符号链接不下载' });
+        continue;
+      }
+      if (kind !== 'file') {
+        skipped.push({ rel: child, note: '非常规文件不下载' });
+        continue;
+      }
+      const size = entry && entry.size;
+      files.push({ rel: child, size: Number.isSafeInteger(size) && size >= 0 ? size : 0 });
+    }
+  }
+  return { files, skipped };
 }
 
 /** mode 渲染为 '0o' + 3 位以上八进制（如 0o755、0o4755）。 */
@@ -1201,6 +1271,21 @@ async function downloadToLocal(client, spec) {
     ensureNotAborted(signal);
   };
   await recheck();
+  // resume 的已完成项跳过（镜像 upload 的等大跳过语义）：本地目标已存在且与远端等长 → 不打开
+  // .part、不重传。按长度比对不验证内容前缀（与续传语义一致）。
+  if (resume) {
+    let localInfo = null;
+    try {
+      localInfo = await lstat(local);
+    } catch {
+      localInfo = null;
+    }
+    if (localInfo && localInfo.isFile() && !localInfo.isSymbolicLink() && localInfo.size === size) {
+      ensureNotAborted(signal);
+      await recheck();
+      return `远端 ${remote} 已有等长本地文件（${formatSize(size)}），按续传语义跳过下载。`;
+    }
+  }
   await mkdir(dirname(local), { recursive: true });
   await recheck();
   const { file, info } = await openDownloadTemp(temp, resume);
