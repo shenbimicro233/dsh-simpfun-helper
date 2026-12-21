@@ -41,6 +41,15 @@ export const MAX_UPLOAD_CHUNK_SIZE_BYTES = 1024 * 1024;
 /** 并行写入缓冲上限：即使用户同时调高并发与块大小，也避免内存失控。 */
 export const MAX_UPLOAD_BUFFER_BYTES = 64 * 1024 * 1024;
 
+/** 单文件下载并行 READ 请求数默认值（经 sftpDownloadReadConcurrency 配置调整；8 路 × 32KB in-flight ≈ 12.8MB/s 理论值，FileZilla 同款流水线）。 */
+export const DEFAULT_DOWNLOAD_READ_CONCURRENCY = 8;
+
+/** 单文件下载并行 READ 请求数上限（sftpDownloadReadConcurrency 夹取上界）：限制最坏内存占用并降低远端限流风险。 */
+export const MAX_DOWNLOAD_READ_CONCURRENCY = 32;
+
+/** 单个 SFTP READ 请求的块大小：直接按 32KB 分片（服务端 maxDataLen 通常 32KB，ssh2 read 内部同值截断）。 */
+const DOWNLOAD_READ_CHUNK_BYTES = 32768;
+
 /** 连接被拒/认证失败特征（命中后强制刷新凭据重试一次）。 */
 export const REFUSED_RE = /connection refused|econnrefused|authentication|auth fail|permission denied/i;
 
@@ -302,6 +311,16 @@ function sftpClose(sftp, handle) {
   });
 }
 
+/** 底层 SFTP read → Promise；返回 { bytesRead, buffer }（ssh2 回调第 2/3 参）。 */
+function sftpRead(sftp, handle, buffer, offset, length, position) {
+  return new Promise((resolve, reject) => {
+    sftp.read(handle, buffer, offset, length, position, (err, bytesRead, buf) => {
+      if (err) reject(err);
+      else resolve({ bytesRead, buffer: buf ?? buffer });
+    });
+  });
+}
+
 /** 底层 SFTP fstat → Promise；用于校验恢复/最终写入结果。 */
 function sftpFstat(sftp, handle) {
   return new Promise((resolve, reject) => {
@@ -326,6 +345,17 @@ function supportsParallelResume(client) {
     && typeof sftp.close === 'function'
     && typeof sftp.fstat === 'function'
     && typeof sftp.fsetstat === 'function',
+  );
+}
+
+/** 判断底层客户端是否具备并行分片下载所需的全部 API（open/read/close 回调形态）。 */
+function supportsParallelDownload(client) {
+  const sftp = client && client.sftp;
+  return Boolean(
+    sftp
+    && typeof sftp.open === 'function'
+    && typeof sftp.read === 'function'
+    && typeof sftp.close === 'function',
   );
 }
 
@@ -1069,6 +1099,94 @@ async function openDownloadTemp(temp, resume) {
   }
 }
 
+/** 并行 READ 分片下载：[start, size) 按 32KB 切片 N 路在途，乱序 pwrite 绝对偏移（续传不触碰既有 temp 前缀）；单 READ 不足未到预检边界在同一槽续读，到边界仍不满或读到 0 视为 EOF 且 total 按实际字节计，任一分片失败/取消即停止领取并等在途收尾抛首个错误。 */
+async function parallelDownloadChunks(sftp, spec) {
+  const { handle, file, start, size, signal, count } = spec;
+  ensureNotAborted(signal);
+  const concurrency = normalizePositiveInteger(
+    spec.concurrency,
+    DEFAULT_DOWNLOAD_READ_CONCURRENCY,
+    1,
+    MAX_DOWNLOAD_READ_CONCURRENCY,
+  );
+  const totalBytes = Math.max(0, size - start);
+  const activeCount = totalBytes === 0
+    ? 0
+    : Math.max(1, Math.min(concurrency, Math.ceil(totalBytes / DOWNLOAD_READ_CHUNK_BYTES)));
+  if (activeCount === 0) return;
+
+  let active = 0;
+  let nextOffset = 0;
+  let eof = false;
+  let failed = false;
+  let firstError;
+  let settled = false;
+  let settle;
+  const done = new Promise((resolve, reject) => { settle = { resolve, reject }; });
+  const settleDone = (error) => {
+    if (settled) return;
+    settled = true;
+    if (error) settle.reject(error);
+    else settle.resolve();
+  };
+
+  const finishTask = (error) => {
+    active -= 1;
+    if (error && !firstError) firstError = error;
+    if (firstError) {
+      failed = true;
+      if (active === 0) settleDone(firstError);
+      return;
+    }
+    if (!eof && nextOffset < totalBytes) dispatch();
+    if (active === 0) settleDone();
+  };
+
+  const dispatch = () => {
+    if (failed || eof || signal?.aborted || nextOffset >= totalBytes) return;
+    const offset = nextOffset;
+    const length = Math.min(DOWNLOAD_READ_CHUNK_BYTES, totalBytes - offset);
+    nextOffset += length;
+    active += 1;
+    void (async () => {
+      try {
+        const buffer = Buffer.allocUnsafe(length);
+        let filled = 0;
+        let pos = start + offset;
+        while (filled < length) {
+          ensureNotAborted(signal);
+          const read = await raceAbort(sftpRead(sftp, handle, buffer, filled, length - filled, pos), signal);
+          const bytesRead = Number(read && read.bytesRead);
+          if (!Number.isSafeInteger(bytesRead) || bytesRead < 0 || bytesRead > length - filled) {
+            throw new Error(`远端读取长度异常（期望至多 ${length - filled} 字节，实际 ${String(read && read.bytesRead)} 字节）。`);
+          }
+          if (bytesRead === 0) { eof = true; break; }
+          filled += bytesRead;
+          pos += bytesRead;
+          if (filled < length && pos >= size) { eof = true; break; }
+        }
+        if (filled > 0) {
+          if (failed) return finishTask();
+          count(filled);
+          if (failed || signal?.aborted) return finishTask();
+          const written = await file.write(buffer, 0, filled, start + offset);
+          if (!written || written.bytesWritten !== filled) {
+            throw new Error(`本地写入不完整（期望 ${filled} 字节，实际 ${String(written && written.bytesWritten)} 字节）。`);
+          }
+        }
+        finishTask();
+      } catch (err) {
+        finishTask(err);
+      }
+    })();
+  };
+
+  for (let slot = 0; slot < activeCount; slot += 1) dispatch();
+  if (active === 0) settleDone();
+  await done;
+  ensureNotAborted(signal);
+}
+
 /** 按整批预算计入续传前缀与每个数据块，校验完整后原子替换目标。 */
 async function downloadToLocal(client, spec) {
   const { remote, local, maxBytes, signal, resume, consumeBytes, validateLocalWrite } = spec;
@@ -1106,17 +1224,33 @@ async function downloadToLocal(client, spec) {
     else if (info.size) await file.truncate(0);
     if (start < size) {
       ensureNotAborted(signal);
-      streamGuard = attachStreamErrorGuard(remoteStream(client, remote, start), 'download', spec.credential);
-      const source = await raceAbort(Promise.race([streamGuard.opened, streamGuard.failed]), signal, () => {
-        void Promise.resolve(streamGuard.opened).then(stream => stream?.destroy?.()).catch(() => {});
-      });
-      const counter = new Transform({
-        transform(chunk, _encoding, callback) {
-          try { count(chunk.length); } catch (err) { callback(err); return; }
-          callback(null, chunk);
-        },
-      });
-      await Promise.race([pipeline(source, counter, file.createWriteStream({ start }), { signal }), streamGuard.failed]);
+      const sftp = client.sftp;
+      if (supportsParallelDownload(client)) {
+        // 主路径：并行 READ 分片（句柄成功/失败/取消全路径 close；迟到关闭吞掉）。
+        let handle;
+        try {
+          handle = await raceAbort(sftpOpen(sftp, remote, 'r'), signal);
+          await parallelDownloadChunks(sftp, {
+            handle, file, start, size, signal, count,
+            concurrency: spec.downloadReadConcurrency,
+          });
+        } finally {
+          if (handle) void Promise.resolve().then(() => sftpClose(sftp, handle)).catch(() => {});
+        }
+      } else {
+        // 回退路径：底层无 open/read/close（fake client/异常环境）时保留既有单流实现。
+        streamGuard = attachStreamErrorGuard(remoteStream(client, remote, start), 'download', spec.credential);
+        const source = await raceAbort(Promise.race([streamGuard.opened, streamGuard.failed]), signal, () => {
+          void Promise.resolve(streamGuard.opened).then(stream => stream?.destroy?.()).catch(() => {});
+        });
+        const counter = new Transform({
+          transform(chunk, _encoding, callback) {
+            try { count(chunk.length); } catch (err) { callback(err); return; }
+            callback(null, chunk);
+          },
+        });
+        await Promise.race([pipeline(source, counter, file.createWriteStream({ start }), { signal }), streamGuard.failed]);
+      }
     }
     await file.close();
     await recheck();

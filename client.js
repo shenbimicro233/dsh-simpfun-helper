@@ -123,6 +123,7 @@ window.__ModuleLoader__.load({
       fSftpReadMaxKB: '读回内容上限（KB）',
       fSftpUploadWriteConcurrency: '单文件并行写入数',
       fSftpUploadChunkSizeBytes: '单文件写入块大小（字节）',
+      fSftpDownloadReadConcurrency: '单文件下载读并发',
       fLocalFileRoots: '本地文件根目录（逗号分隔）',
       gActionOps: '实例操作（simpfun_action）',
       gSftpOps: 'SFTP 文件操作（变更类）',
@@ -149,6 +150,7 @@ window.__ModuleLoader__.load({
       hSftpReadMaxKB: 'SFTP read 单次读回内容的大小上限，单位 KB，范围 1–1024（默认 128）。超出会提示改用 download 操作；行数上限固定 1000。',
       hSftpUploadWriteConcurrency: '单个上传文件保持的并行 SFTP WRITE 请求数，范围 1–256（默认 64）。提高可改善高延迟网络吞吐，过高可能被远端限制。',
       hSftpUploadChunkSizeBytes: '单个 SFTP WRITE 块大小，单位字节，范围 1024–1048576（默认 32768）。部分 SFTP 服务对非默认块大小兼容性较差，失败时会回退串行模式。',
+      hSftpDownloadReadConcurrency: '单个下载文件保持的并行 SFTP READ 请求数，范围 1–32（默认 8）。下载按 32 KiB 分片乱序写入本地临时文件，提高可改善高延迟网络的下载吞吐，过高可能被远端限制。',
       hLocalFileRoots: '受限模式下上传/下载允许访问的本地目录，逗号分隔；留空使用内置工作区、桌面和下载目录。目录外的文件/目录仍可经一次性授权卡上传（仅授权本次，不写入名单）。Full access 不受这些插件目录限制。',
     };
 
@@ -762,6 +764,7 @@ window.__ModuleLoader__.load({
       { key: 'sftpReadMaxKB', label: 'fSftpReadMaxKB', help: 'hSftpReadMaxKB', kind: 'number', default: 128, min: 1, max: 1024, panel: 'transfer' },
       { key: 'sftpUploadWriteConcurrency', label: 'fSftpUploadWriteConcurrency', help: 'hSftpUploadWriteConcurrency', kind: 'number', default: 64, min: 1, max: 256, panel: 'transfer' },
       { key: 'sftpUploadChunkSizeBytes', label: 'fSftpUploadChunkSizeBytes', help: 'hSftpUploadChunkSizeBytes', kind: 'number', default: 32768, min: 1024, max: 1048576, valueUnit: 'KiB', panel: 'transfer' },
+      { key: 'sftpDownloadReadConcurrency', label: 'fSftpDownloadReadConcurrency', help: 'hSftpDownloadReadConcurrency', kind: 'number', default: 8, min: 1, max: 32, panel: 'transfer' },
       { key: 'localFileRoots', label: 'fLocalFileRoots', help: 'hLocalFileRoots', kind: 'list', panel: 'transfer' },
     ];
     const SETTING_FIELD_DEFS = FIELD_DEFS.filter((def) => def.panel === 'settings');

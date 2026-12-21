@@ -215,6 +215,7 @@ export async function runSftpBatch(spec) {
         operation, remote: file.remote, local: file.abs ?? file.local, credential, signal, resume,
         sizeBytes: file.bytes, sizeMB: file.bytes / 1048576,
         uploadWriteConcurrency: spec.uploadWriteConcurrency, uploadChunkSizeBytes: spec.uploadChunkSizeBytes,
+        downloadReadConcurrency: spec.downloadReadConcurrency,
         remoteSize: item.bytes, maxBytes, consumeBytes, validateLocalWrite,
         onProgress: files.length === 1 ? line => emit(onProgress, line) : undefined,
         onBytes: onProgress && files.length > 1 ? onBytes : undefined,

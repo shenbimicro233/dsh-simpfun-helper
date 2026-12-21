@@ -69,6 +69,15 @@ function resolveUploadTuning(config) {
   }
 }
 
+/** 每次下载操作读取单文件并行 READ 并发快照；非法/不可读时由 SFTP 客户端回默认。 */
+function resolveDownloadReadConcurrency(config) {
+  try {
+    return readVolatile(config && config.sftpDownloadReadConcurrency);
+  } catch {
+    return undefined;
+  }
+}
+
 /** read 字节上限配置快照（sftpReadMaxKB，1–1024 夹取；非法/不可读回默认 128）。 */
 function resolveReadMaxKB(config) {
   try {
@@ -711,6 +720,7 @@ export async function executeSftp(ctx, config, deps, args, exec = {}, options = 
   check.transferLimit = pool.getMax();
   check.readMaxBytes = resolveReadMaxKB(config) * 1024;
   check.uploadTuning = operation === 'upload' ? resolveUploadTuning(config) : {};
+  check.downloadReadConcurrency = operation === 'download' ? resolveDownloadReadConcurrency(config) : undefined;
   if (check.inputs) {
     const plan = await prepareBatch(operation, check, config, permissions, exec.signal);
     if (!plan.ok) return plan.message;
