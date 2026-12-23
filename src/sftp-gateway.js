@@ -193,10 +193,9 @@ async function fetchSftpCredential(ctx, config, deps, instanceId, signal) {
       };
     }
     const body = result.data;
-    // 容忍直接四元组形态（信封 data 或顶层均可）。
-    const candidate = (body && typeof body === 'object')
-      ? (isCompleteQuad(body.data) ? body.data : (isCompleteQuad(body) ? body : null))
-      : null;
+    // 单一文档形态（api-177911612）：信封 {code, data:{ip, port, user_name, password}} 双层 data；
+    // 信封顶层平级四元组非文档形态，不做兜底容错。
+    const candidate = (body && typeof body === 'object') ? (isCompleteQuad(body.data) ? body.data : null) : null;
     if (!candidate) {
       return { ok: false, kind: 'shape', status: result.status, msg: '服务端返回的 SFTP 凭据不完整（ip/port/user_name/password 缺失）' };
     }

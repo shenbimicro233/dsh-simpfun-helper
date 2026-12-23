@@ -20,6 +20,8 @@ const MSG_WHITELIST_REJECTED = '当前运营商/IP 不在简幻欢允许范围�
 const MSG_SERVICE_UNAVAILABLE = '简幻欢服务暂时不可用，请稍后再试';
 /** 撤回（signal 已中止）时的内部错误消息；seam 按 signal.aborted 归结为 cancelled，不外显。 */
 const MSG_ABORTED = '登录已中止';
+/** 登录成功后的下一步指路（成功 notify 与部分成功 statusDetail 变体共用，常量单源）。 */
+const MSG_LOGIN_NEXT_STEP = '新建对话并选择「简幻欢助手」预设即可开始使用';
 
 /** 登录失败结果映射为固定中文文案（不拼接响应原文与凭据）。 */
 function loginFailMessage(result) {
@@ -109,9 +111,9 @@ export function registerLogin(ctx, config, deps) {
           // 登录已成功：token 照常保存，探针失败只降级为 unknown。
           status = 'unknown';
           statusDetail = probeRes.ok
-            ? '登录成功，但账号信息返回异常，已保存登录凭据'
+            ? '登录成功，但账号信息返回异常，已保存登录凭据。' + MSG_LOGIN_NEXT_STEP
             : '登录成功，但校验账号信息未通过（类型 ' + probeRes.kind
-              + (probeRes.status ? '，HTTP ' + probeRes.status : '') + '），已保存登录凭据';
+              + (probeRes.status ? '，HTTP ' + probeRes.status : '') + '），已保存登录凭据。' + MSG_LOGIN_NEXT_STEP;
         }
 
         throwIfAborted(session.signal);
@@ -127,7 +129,7 @@ export function registerLogin(ctx, config, deps) {
             statusDetail,
           },
         });
-        if (!session.signal?.aborted) await runDetached(() => session.notify({ message: '登录成功' }), { operation: 'login-notify', domain: 'auth', secrets: [username, passwd, token] });
+        if (!session.signal?.aborted) await runDetached(() => session.notify({ message: '登录成功：' + MSG_LOGIN_NEXT_STEP }), { operation: 'login-notify', domain: 'auth', secrets: [username, passwd, token] });
       } catch (error) {
         let declined = false;
         try { declined = error instanceof AuthorizationDeclinedError; } catch { /* 无法读取类型。 */ }

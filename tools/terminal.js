@@ -16,6 +16,7 @@ import { assertInstanceId, sanitizeApprovalText } from '../src/validate.js';
 import { resolveSimpfunPermissions, permissionSourceText } from '../src/permissions.js';
 import { readVolatile } from '../src/config.js';
 import { persistOperationGrant } from '../src/permission-preferences.js';
+import { fetchAllInstanceIds, pruneInstanceGrants } from '../src/grant-maintenance.js';
 import { probeJobs, startTerminalBackgroundJob } from '../src/sftp-jobs.js';
 
 /** 审批问题稳定 id。 */
@@ -111,6 +112,24 @@ async function executeTerminalWork(deps, callArgs, mode, state, { signal, persis
   return { ...outcome, text: [text, persistNote, permissionNote].filter(Boolean).join('\n') };
 }
 
+/**
+ * 失败路径兜底：仅在终端执行失败后，成功拉到完整实例列表且目标实例不在其中时，
+ * 清理其免审批授权并在结果文本附注；成功/列表失败/实例仍存在一律原样返回。
+ * 全程 try-catch：绝不改变主结果的成败语义与文本主体（除附注行）。
+ */
+async function applyPruneFallback(ctx, config, deps, instanceId, outcome) {
+  if (outcome.ok) return outcome;
+  try {
+    const all = await fetchAllInstanceIds(deps);
+    if (!all.ok || all.ids.includes(instanceId)) return outcome;
+    const pruned = await pruneInstanceGrants(ctx, config, all.ids);
+    if (!pruned.includes(instanceId)) return outcome;
+    return { ...outcome, text: outcome.text + `\n已自动移除实例 ${instanceId} 的免审批授权（实例不存在）。` };
+  } catch {
+    return outcome;
+  }
+}
+
 /** 执行一次 simpfun_terminal 调用：校验 → 登录态预检 → 按当前会话策略分支（审批先行）→ 后台或同步执行。 */
 export async function runSimpfunTerminal(ctx, deps, args, exec = {}, config = {}, options = {}) {
   const mode = args && args.operation;
@@ -182,7 +201,10 @@ export async function runSimpfunTerminal(ctx, deps, args, exec = {}, config = {}
     }
   }
 
-  const work = (signal) => executeTerminalWork(deps, callArgs, mode, state, { signal, persistNote, permissionNote });
+  const work = async (signal) => {
+    const outcome = await executeTerminalWork(deps, callArgs, mode, state, { signal, persistNote, permissionNote });
+    return applyPruneFallback(ctx, config, deps, callArgs.instanceId, outcome);
+  };
 
   const wantBackground = !args || args.background !== false;
   let degradeNote = '';
@@ -219,7 +241,7 @@ export async function registerTerminalTools(ctx, config, deps) {
   ctx.tools.register(defineTool({
     name: 'simpfun_terminal',
     description: [
-      'Access the running server console over WebSocket. Check game_info with simpfun_instance and commands with simpfun_onecmd_menu. Use game commands such as Minecraft say. The console does not run shell commands like echo.',
+      'Access the running server console over WebSocket. Check game_info with simpfun_instance. Use game commands such as Minecraft say. The console does not run shell commands like echo.',
       'exec can change server state. Ordinary Full access runs directly. Otherwise DSH ask permits denial, one-time approval or a persistent grant. The never policy cannot prompt. Required approval precedes jobs and connections. Denial or unavailable approval prevents connection.',
       'A persistent terminal:exec:<instanceId> grant covers ALL commands on that instance across sessions sharing settings. It stores no command text. Remove it in Settings to revoke.',
       'Background jobs return an ID and notify on completion. Use job_output, job_list or job_kill to inspect output, list jobs or cancel.',

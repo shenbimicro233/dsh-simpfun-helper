@@ -22,6 +22,9 @@ export async function runSimpfunTasks(ctx, deps, args, exec = {}, options = {}) 
   }
   let result;
   if (mode === 'queue') {
+    // 总体队列端点：路径字面含 1 是文档约定（非假实例 ID），该端点 security:[] 免鉴权，
+    // 响应为扁平七字段 {code, running, waiting, num_first_waiting, running_pro, waiting_pro, num_first_waiting_pro}。
+    // 文档依据：知识库 pages/api-500274350.md（api-500274350）。
     result = await api.get('/api/ins/1/tasks', { query: { auth: false }, signal: exec && exec.signal });
   } else {
     const instanceId = args && args.instanceId;

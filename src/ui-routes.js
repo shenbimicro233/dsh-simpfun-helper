@@ -10,6 +10,7 @@ import { normalizeResult } from './normalize.js';
 import { maskSecrets, safeGet, safeText } from './safe-text.js';
 import { reportFailure, runDetached } from './error-boundaries.js';
 import { createOverviewService, projectAccount, projectInstances, projectInsDetail } from './overview.js';
+import { fetchAllInstanceIds, pruneInstanceGrants, clearInstanceGrants } from './grant-maintenance.js';
 
 /** 端点路径（/api 前缀带前导斜杠）。 */
 const ENDPOINT_STATUS = '/api/simpfun.status';
@@ -174,12 +175,22 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
     });
   }
 
-  /** POST logout：撤回在途登录尝试后删除凭据记录与 SFTP 缓存记录。 */
+  /** POST logout：撤回在途登录尝试后删除凭据记录、SFTP 缓存记录与免审批授权名单。 */
   async function handleLogout() {
     await cancelActiveAttempt();
     await deleteApiToken(ctx);
     await deleteSftpRecords(ctx);
-    return { ok: true };
+    // 登出即清除本插件全部本机敏感数据：免审批授权名单一并清空（volatile 原地写）。
+    // 授权清空失败不阻塞登出响应（凭据删除已完成——主安全语义达成），仅记诊断；
+    // grantsNote 为内部诊断标记，UI 不展示技术细节。
+    let grantsNote;
+    try {
+      await clearInstanceGrants(ctx, config);
+    } catch (error) {
+      grantsNote = 'prune-failed';
+      reportFailure(error, { operation: 'logout-grant-clear', domain: 'config' });
+    }
+    return { ok: true, ...(grantsNote ? { grantsNote } : {}) };
   }
 
   /** POST auth：登录表单提交/取消（JSON 体 → 桥内核）。 */
@@ -220,9 +231,10 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
       const bounded = maskSecrets(typeof result.msg === 'string' ? result.msg : String(result.msg ?? '')).slice(0, 200);
       return { ok: false, reason: 'api', status: result.status ?? null, msg: bounded };
     }
+    // 文档形态（api-ins-list.md，api-203443272）：信封 body 为 {code, list} 平级、无 data 层；
+    // 单一形态取值，不做 {data.list} 旧形态兜底（旧形态仅留测试夹具反向断言）。
     const envelope = result.data;
-    const raw = Array.isArray(envelope?.list) ? envelope.list
-      : (envelope && typeof envelope === 'object' && Array.isArray(envelope.data?.list)) ? envelope.data.list : [];
+    const raw = Array.isArray(envelope?.list) ? envelope.list : [];
     const instances = [];
     for (const ins of raw.slice(0, INSTANCES_MAX)) {
       const id = ins && ins.id != null ? String(ins.id) : '';
@@ -235,7 +247,13 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
     }
     const payload = { ok: true, instances, fetchedAt: new Date().toISOString() };
     instancesCache = { at: now, payload };
-    return payload;
+    // 清理触发：独立拉取不截断的全量实例列表后清理失效授权（await 完成再把
+    // pruned 计数并入本次响应；全量拉取失败不清理、不写字段）。缓存对象不携带
+    // pruned，避免跨请求污染；清理写回幂等，两次触发零写。
+    const all = await fetchAllInstanceIds(deps);
+    if (!all.ok) return payload;
+    const pruned = await pruneInstanceGrants(ctx, config, all.ids);
+    return { ...payload, pruned: pruned.length };
   }
 
   /** 基础与总览端点注册（每条独立兜底 500）。 */
@@ -272,6 +290,12 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
               ...(detailOk ? { detail: detailProjection } : {}),
             };
           }));
+          // 清理触发：与 serveInstances 同源语义（完整列表 + 幂等清理），pruned 并入本次响应。
+          const all = await fetchAllInstanceIds(deps);
+          if (all.ok) {
+            const pruned = await pruneInstanceGrants(ctx, config, all.ids);
+            return jsonResponse({ ...result, instances, pruned: pruned.length, identity, identityChanged });
+          }
           return jsonResponse({ ...result, instances, identity, identityChanged });
         } catch {
           return jsonResponse(INTERNAL_ERROR_PAYLOAD, 500);

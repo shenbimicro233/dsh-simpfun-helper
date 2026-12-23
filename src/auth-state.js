@@ -9,7 +9,7 @@ import { safeGet, safeText } from './safe-text.js';
 /** 凭据失效的结构化错误码（工具结果中出现） */
 export const SIMPFUN_TOKEN_INVALID = 'SIMPFUN_TOKEN_INVALID';
 
-const LOGIN_RECOVERY_GUIDANCE = '无法执行该操作';
+const LOGIN_RECOVERY_GUIDANCE = '请在侧栏「简幻欢」主页登录后重试';
 
 /** 读取当前登录态：无凭据记录为 'absent'，其余取记录 payload.status（缺省 'unknown'）。 */
 export async function authState(ctx) {
@@ -60,6 +60,6 @@ export function authGuidance(state) {
     case 'blocked':
       return '当前网络/运营商被简幻欢访问策略限制（白名单）：请更换网络环境，或按平台提示在微信小程序完成认证后重试。';
     default:
-      return '凭据状态未知（可能已过期）：将尝试本次调用；若返回未登录，请提示用户在「简幻欢」侧栏重新登录后重试。';
+      return '凭据状态未知（可能已过期）：将尝试本次调用；若返回未登录，请在侧栏「简幻欢」主页登录后重试。';
   }
 }

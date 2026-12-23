@@ -15,7 +15,6 @@ import { registerInstanceTool } from './tools/instance.js';
 import { registerFileListTool } from './tools/file-list.js';
 import { registerFileReadTool } from './tools/file-read.js';
 import { registerPropertiesTool } from './tools/properties.js';
-import { registerOnecmdMenuTool } from './tools/onecmd-menu.js';
 import { docsSearchTool } from './tools/docs-search.js';
 import { docsReadTool } from './tools/docs-read.js';
 import { registerSftpTools } from './tools/sftp.js';
@@ -36,7 +35,7 @@ export const inject = [
   'credentials',
 ];
 
-/** 激活预设入口：在预设作用域内注册全部 15 个 simpfun_* 工具（config/deps 来自 simpfunCore 服务桥）。 */
+/** 激活预设入口：在预设作用域内注册全部 14 个 simpfun_* 工具（config/deps 来自 simpfunCore 服务桥）。 */
 export async function apply(ctx) {
   const core = ctx.simpfunCore;
   if (!core || !core.config || !core.deps) {
@@ -52,14 +51,13 @@ export async function apply(ctx) {
   // 变更操作注册表 + simpfun_action 审批门（async 注册：动态引入 dsh-tools）。
   await registerActionTools(ctx, config, deps);
 
-  // 只读 API 工具 ×7（account/instances/instance/file_list/file_read/properties/onecmd_menu）。
+  // 只读 API 工具 ×6（account/instances/instance/file_list/file_read/properties）。
   registerAccountTool(ctx, config, deps);
   registerInstancesTool(ctx, config, deps);
   registerInstanceTool(ctx, config, deps);
   registerFileListTool(ctx, config, sftpReadonlyDeps);
   registerFileReadTool(ctx, config, sftpReadonlyDeps);
   registerPropertiesTool(ctx, config, deps);
-  registerOnecmdMenuTool(ctx, config, deps);
 
   // 文档检索工具（在线-only）：base 传 getter，每次 execute 读取 volatile 快照；
   // web 经 ctx.get('web') 使用点探测（web 缝缺失只降级 docs 工具）；空串回退 schema 默认，

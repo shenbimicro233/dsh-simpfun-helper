@@ -19,11 +19,15 @@ export function taskStatusLabel(status) {
 /** 队列计数段（任务列表/总体队列共用字段名）。 */
 function queueLines(data) {
   const num = (value) => (typeof value === 'number' ? value : JSON.stringify(value) ?? '?');
+  // 字段序与文档一致（api-500274350 总体队列 / api-177911453 任务列表，两端点均含这六项）；
+  // num_first_waiting(_pro) 的文档语义是"第一个独立等待任务编号"（每队列任务编号，非计数权重）。
   return [
     `正在执行：${num(data.running)}`,
     `等待执行：${num(data.waiting)}`,
+    `第一个独立等待任务编号：${num(data.num_first_waiting)}`,
     `Pro 队列正在执行：${num(data.running_pro)}`,
     `Pro 队列等待执行：${num(data.waiting_pro)}`,
+    `Pro 队列第一个独立等待任务编号：${num(data.num_first_waiting_pro)}`,
   ];
 }
 
@@ -39,9 +43,7 @@ export function renderTaskList(data) {
     const createTime = typeof task.create_time === 'string' ? `，下发时间 ${task.create_time}（UTC）` : '';
     return `${id} ${taskStatusLabel(task.status)}：${comment}${createTime}`;
   });
-  // 权重字段有意裁剪，输出行已注明，避免被解读为接口无此数据。
   return ['实例任务列表：', ...lines, '', ...queueLines(data),
-    '（另有 num_first_waiting 等队列权重字段未展示。）',
     '任务编号可传入 simpfun_action 的 cancel_task（取消任务）。'].join('\n');
 }
 

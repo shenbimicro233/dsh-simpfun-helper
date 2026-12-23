@@ -7,9 +7,6 @@ import { authGuidance } from './auth-state.js';
 import { failureFromApiResult, toToolError, throwIfAborted } from './errors.js';
 import { safeGet, safeText } from './safe-text.js';
 
-/** 渲染 Onecmd 菜单树的最大行数（含截断标记行）。 */
-export const ONECMD_MAX_LINES = 200;
-
 /** 行窗口默认字符上限（32KB）。 */
 export const WINDOW_MAX_CHARS = 32768;
 
@@ -40,23 +37,6 @@ export function capChars(s, n) {
 /** 折叠连续空白（含换行）为单个空格。 */
 function collapseSpaces(s) {
   return s.replace(/\s+/g, ' ').trim();
-}
-
-/** 解码常见 HTML 实体（&nbsp; &quot; &#39; &lt; &gt;，最后 &amp; 防二次解码）。 */
-function decodeEntities(s) {
-  return s
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
-}
-
-/** 去 HTML 标签、解码常见实体、折叠空白并截断（用于 onecmd notice 等）。 */
-function stripHtmlish(s, max = 200) {
-  if (typeof s !== 'string') return '';
-  return capChars(collapseSpaces(decodeEntities(s.replace(/<[^>]*>/g, ' '))), max);
 }
 
 /** 行窗口：取文本第 offset 行起 limit 行，行首带绝对行号；超长截断并提示上下余行。 */
@@ -112,80 +92,19 @@ export function isProbablyBinary(content) {
   return bad / total > 0.3;
 }
 
-/** 渲染一键命令菜单（JSON 字符串或宽容形态数组）；空/解析失败以标记对象返回。 */
-export function renderOnecmdTree(data) {
-  let tree = data;
-  if (typeof tree === 'string') {
-    if (tree.trim() === '') return { empty: true };
-    try {
-      tree = JSON.parse(tree);
-    } catch {
-      return { parseError: true };
-    }
-  }
-  if (tree === null || tree === undefined) return { empty: true };
-  if (!Array.isArray(tree)) return { parseError: true };
-
-  const lines = [];
-  const MAX_DEPTH = 20;
-
-  const paramSummary = (params) => {
-    if (!Array.isArray(params)) return '';
-    const parts = params.map((p) => {
-      const name = typeof p.name === 'string' && p.name ? p.name : '参数';
-      if (p.type === 'select' && Array.isArray(p.options)) {
-        const labels = p.options.map((o) => (o && o.label != null ? o.label : o && o.value)).filter((v) => v != null);
-        return `${name}(select: ${labels.join('/')})`;
-      }
-      if (p.hint) return `${name}(string，提示: ${p.hint})`;
-      return `${name}(string)`;
-    });
-    return capChars(parts.join('、'), 160);
-  };
-
-  const renderNode = (node, depth) => {
-    const indent = '  '.repeat(depth);
-    if (node === null || typeof node !== 'object') return;
-    const name = typeof node.name === 'string' && node.name ? node.name : '（未命名）';
-    if (depth >= MAX_DEPTH) {
-      lines.push(`${indent}${name}｜…（层级过深，已省略）`);
-      return;
-    }
-    if (Array.isArray(node.list)) {
-      lines.push(`${indent}${name}`);
-      for (const child of node.list) renderNode(child, depth + 1);
-      return;
-    }
-    const segs = [`${indent}${name}`];
-    const ps = paramSummary(node.params);
-    if (ps) segs.push(`参数: ${ps}`);
-    if (typeof node.command === 'string' && node.command) segs.push(`命令: ${capChars(node.command, 200)}`);
-    lines.push(segs.join('｜'));
-    if (typeof node.notice === 'string' && node.notice.trim() !== '') {
-      lines.push(`${indent}说明: ${stripHtmlish(node.notice, 200)}`);
-    }
-  };
-
-  for (const node of tree) renderNode(node, 0);
-  if (lines.length > ONECMD_MAX_LINES) {
-    const kept = lines.slice(0, ONECMD_MAX_LINES - 1);
-    kept.push(`…（菜单较大，共 ${lines.length} 行，仅显示前 ${ONECMD_MAX_LINES - 1} 行）`);
-    return kept.join('\n');
-  }
-  return lines.join('\n');
-}
-
 /** 渲染实例概要列表；cpu/ram/disk 为无单位字符串，按核/GB 标注单位。 */
 export function renderInstances(list, { max = 50 } = {}) {
   if (!Array.isArray(list)) return '未获取到实例列表（服务端返回为空）。';
   if (list.length === 0) return '当前账号暂无实例。';
   const header = `共 ${list.length} 个实例${list.length > max ? `（仅显示前 ${max} 个）` : ''}：`;
+  // 实例状态码说明只在列表头出现一次（api-ins-list：state 无枚举文档，通常 0 为正常），不再逐行重复。
+  const stateNote = '（实例状态码：文档未提供枚举，通常 0 为正常；运行状态详情可用 simpfun_instance 查看。）';
   const rows = [];
   for (const ins of list.slice(0, max)) {
     if (ins === null || typeof ins !== 'object') continue;
     const segs = [`id ${ins.id != null ? ins.id : '（未知）'}`];
     segs.push(`名称: ${typeof ins.name === 'string' && ins.name ? ins.name : '（未命名）'}`);
-    if (ins.state != null) segs.push(`实例状态码: ${instanceStateSuffix(ins.state)}`);
+    if (ins.state != null) segs.push(`实例状态码: ${ins.state}`);
     if (ins.cpu != null) segs.push(`CPU: ${ins.cpu} 核`);
     if (ins.ram != null) segs.push(`内存: ${ins.ram} GB`);
     if (ins.disk != null) segs.push(`磁盘: ${ins.disk} GB`);
@@ -193,7 +112,7 @@ export function renderInstances(list, { max = 50 } = {}) {
     if (ins.last_paid_time != null) segs.push(`最近付费: ${ins.last_paid_time}`);
     rows.push('- ' + segs.join('｜'));
   }
-  return [header, ...rows].join('\n');
+  return [header, stateNote, ...rows].join('\n');
 }
 
 /** SFTP 列表渲染默认分页上限（与 sftp-client 的 DEFAULT_LIST_LIMIT 保持一致；工具层夹取后传入）。 */
@@ -299,7 +218,7 @@ function detailStatusLabel(v) {
   return label != null ? `${label}（${v}）` : v;
 }
 
-/** 实例状态码统一文案：附「0 通常为正常」说明。 */
+/** 实例状态码统一文案：附「0 通常为正常」说明（仅单值语境；实例列表用 renderInstances 头部一次性说明）。 */
 function instanceStateSuffix(v) {
   return `${v}（0 通常为正常）`;
 }
@@ -479,18 +398,24 @@ export function renderApiFailure(result, state) {
     const detail = result.msg != null ? result.msg : '（服务端未给出说明）';
     return `积分不足：账号积分低于本次操作所需。服务端返回：${detail}。可先用 simpfun_account 查看积分余额。`;
   }
+  if (result.kind === 'business') {
+    // 信封请求状态码（HTTP 200 + 响应体 code ≠ 200）：服务端已受理并拒绝请求；
+    // 文案只表述"请求状态码"，不并列 HTTP 传输状态，避免"HTTP 200 为何失败"的困惑。
+    const detail = result.msg != null ? result.msg : '（服务端未给出说明）';
+    const code = result.code != null ? result.code : '未知';
+    return `服务端拒绝（请求状态码 ${code}）：${detail}`;
+  }
+  // HTTP 传输层失败（network/timeout/server/http）：HTTP 状态属于传输层，文案不再并列信封 code。
   const kindLabels = {
     network: '网络错误',
     timeout: '请求超时',
     server: '服务端错误',
     http: 'HTTP 错误',
-    business: '业务失败',
   };
   const label = kindLabels[result.kind] || '未知错误';
   const status = result.status != null ? `，HTTP ${result.status}` : '';
-  const code = result.code != null ? `，业务码 ${result.code}` : '';
   const msg = result.msg != null ? result.msg : '（无详细信息）';
-  return `请求失败（${label}${status}${code}）：${msg}`;
+  return `请求失败（${label}${status}）：${msg}`;
 }
 
 /** 在工具执行出口抛出 API 真实失败，纯渲染函数继续返回文案。 */

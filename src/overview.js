@@ -137,9 +137,14 @@ export function projectAccount(data) {
   return { account };
 }
 export function projectInstances(data) {
-  const raw = Array.isArray(data?.list) ? data.list : Array.isArray(data?.data?.list) ? data.data.list : [];
+  // 文档形态（api-ins-list.md，api-203443272）：信封 body 为 {code, list} 平级、无 data 层；
+  // 单一形态取值，不做 {data.list} 旧形态兜底（旧形态仅留测试夹具反向断言）。
+  const raw = Array.isArray(data?.list) ? data.list : [];
   return { instances: raw.filter(item => /^[0-9]{1,16}$/.test(String(item?.id ?? ''))).map(item => ({
-    ...pickFields(item, ['name', 'state', 'status', 'cpu', 'ram', 'disk', 'endtime', 'ip', 'port']), id: String(item.id),
+    // 列表项文档字段只有 id/name/cpu/ram/disk/create_time/last_paid_time/area/version_id/state/ptero_id；
+    // status/endtime/ip/port 不在列表项字段中（修正 7），UI 的 status/state 由
+    // /api/ins/{id}/detail 投影补齐（ui-routes.js overview instances 端点），白名单只保留有据字段。
+    ...pickFields(item, ['name', 'state', 'cpu', 'ram', 'disk']), id: String(item.id),
   })) };
 }
 

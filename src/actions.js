@@ -148,8 +148,11 @@ export const ACTION_REGISTRY = {
       return `将实例 ${instanceId} 改名为 ${params.name}`;
     },
     request(deps, instanceId, params, signal) {
+      // 重命名实例请求体为 multipart/form-data（在线文档 api-399559127 已更新为 multipart；
+      // 本地知识库该页仍是旧版 urlencoded、未同步在线更新，勿据此回退）。
       return deps.api.request('POST', `/api/ins/${instanceId}/rename`, withSignal({
         form: { name: params.name },
+        formEncoding: 'multipart',
       }, signal));
     },
   },
@@ -298,6 +301,8 @@ export const ACTION_REGISTRY = {
       return `对实例 ${instanceId} 执行权限和文件名修复；仅当已出现文件权限或文件名乱码问题时执行。`;
     },
     request(deps, instanceId, _params, signal) {
+      // 工具箱修复端点文档依据：本地知识库 pages/api-331028670.md（urlencoded {action}；200 仅 {code}）。
+      // 在线同名页已被"删除文件"内容覆盖（在线漂移、在线错误），勿按在线页理解本端点。
       return deps.api.request('POST', `/api/ins/${instanceId}/toolbox`, withSignal({
         form: { action: 'fix_permission_and_charset' },
       }, signal));

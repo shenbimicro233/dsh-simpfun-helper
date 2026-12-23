@@ -71,9 +71,9 @@ function tailJoin(chunks, limit, authToken) {
 /** 服务器控制台「未知命令」类回显的窄匹配（避免对普通输出误报）。 */
 const UNKNOWN_COMMAND_PATTERN = /unknown (?:or incomplete )?command|未知(?:或未完成的)?命令/i;
 
-/** 未知命令提示行（固定文案；只追加，不改写服务器原始输出）。 */
+/** 未知命令提示行（固定文案；只追加，不改写服务器原始输出；不引用已删除的工具）。 */
 const UNKNOWN_COMMAND_HINT = '（提示：终端命令发往服务器程序的控制台，不是 shell。'
-  + '可先用 simpfun_instance 确认游戏类型，再用 simpfun_onecmd_menu 查看该实例可用的一键命令。）';
+  + '可先用 simpfun_instance 确认游戏类型，并根据控制台回显修正命令。）';
 
 /** exec 输出含「未知命令」类回显时返回追加提示行，否则空串。 */
 export function unknownCommandHint(output) {

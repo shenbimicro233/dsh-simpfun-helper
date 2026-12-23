@@ -25,6 +25,27 @@ window.__ModuleLoader__.load({
     const DETAIL_URL = '/api/simpfun.overview.ins-detail';
     const INSTANCES_TTL_MS = 60000;
 
+    /** 首访引导卡的 localStorage 标记（仅一次性提示标记，非业务状态）。 */
+    const ONBOARD_KEY = 'dsh-simpfun-helper.onboarded';
+
+    /** 读取首访标记；localStorage 不可用降级为未标记（引导卡每次显示，不抛错）。 */
+    function readOnboarded() {
+      try {
+        return window.localStorage.getItem(ONBOARD_KEY) === '1';
+      } catch {
+        return false;
+      }
+    }
+
+    /** 写入首访标记；localStorage 不可用时静默降级（下次仍显示引导卡）。 */
+    function markOnboarded() {
+      try {
+        window.localStorage.setItem(ONBOARD_KEY, '1');
+      } catch {
+        // 降级：localStorage 不可用，不持久化、下次仍显示。
+      }
+    }
+
     /** 实例列表模块级缓存（60 秒 TTL + 在途去重；刷新按钮强制重取）。 */
     let instancesCache = { at: 0, data: null };
     let instancesInFlight = null;
@@ -40,7 +61,9 @@ window.__ModuleLoader__.load({
           const res = await fetch(INSTANCES_URL, { headers: { accept: 'application/json' } });
           const body = await res.json().catch(() => null);
           if (body && body.ok && Array.isArray(body.instances)) {
-            instancesCache = { at: now, data: { status: 'ready', instances: body.instances } };
+            // pruned 为本次请求附带的一次性清理计数（无则为 0，不渲染提示）。
+            instancesCache = { at: now, data: { status: 'ready', instances: body.instances,
+              pruned: typeof body.pruned === 'number' && body.pruned > 0 ? body.pruned : 0 } };
           } else {
             const reason = body && body.reason === 'auth' ? 'auth' : body && body.reason === 'api' ? 'api' : 'api';
             instancesCache = { at: now, data: { status: 'unavailable', reason, msg: body && typeof body.msg === 'string' ? body.msg : '' } };
@@ -60,6 +83,11 @@ window.__ModuleLoader__.load({
 
     const zh = {
       nav: '简幻欢', overview: '简幻欢主页', welcome: '欢迎使用简幻欢！',
+      onbTitle: '三步开始使用',
+      onbStep1: '① 在下方账号卡登录简幻欢账号——终端、文件操作等需登录后使用。',
+      onbStep2: '② 新建对话，Agent 预设选择「简幻欢助手」——插件工具仅在该预设中可用。',
+      onbStep3: '③ 开始对话：文件管理、终端命令、智能问答、问题排查。',
+      onbDone: '我已理解',
       tabInstances: '实例', tabTransfer: '文件传输', tabOther: '设置',
       myInstances: '我的实例', refresh: '刷新', updated: '数据更新时间',
       filterState: '全部状态', sort: '排序', sortName: '按名称', sortExpiry: '按到期日',
@@ -91,7 +119,7 @@ window.__ModuleLoader__.load({
       waitingFlow: '正在等待登录流程就绪…',
       credentialRotation: '检测到凭据已失效：请重新输入账号密码完成轮换。',
       alreadyLoggedIn: '已经登录，无需重复操作。',
-      logoutDone: '已退出登录并清除本机 SFTP 连接缓存。',
+      logoutDone: '已退出登录并清除本机凭据、SFTP 缓存与免审批授权名单。',
       reqFailed: '请求失败，请稍后重试。',
       opLogin: '正在登录…',
       opSubmit: '正在提交凭据…',
@@ -129,6 +157,9 @@ window.__ModuleLoader__.load({
       gActionOps: '实例操作（simpfun_action）',
       gSftpOps: 'SFTP 文件操作（变更类）',
       gTerminalOps: '终端实例授权',
+      gPruneDone: '已自动移除 {n} 项失效授权。',
+      gPruneHint: '失效实例的授权会在打开本页时自动移除。',
+      gPruneHintAuth: '登录简幻欢后，打开本页将自动移除失效实例的授权。',
       gTerminalEmpty: '暂无实例授权：在终端卡片选择「总是允许」生成；可在此取消勾选撤销。',
       gExtraOps: '其他自定义 id（保留未知条目，不会被静默清除）',
       gGrantPlaceholder: '手动添加 id（如 terminal:exec:12345）',
@@ -262,7 +293,8 @@ window.__ModuleLoader__.load({
         '.simpfun-select:disabled{color:GrayText !important;cursor:not-allowed}' +
         '.simpfun-select option{color:CanvasText;background:Canvas}' +
         '.simpfun-page input{box-sizing:border-box}' +
-        '.simpfun-home{display:flex;flex-direction:column;gap:16px;min-width:0;background:var(--dsw-alias-bg-base,Canvas)}' +
+        '.simpfun-home{position:relative;display:flex;flex-direction:column;gap:16px;min-width:0;background:var(--dsw-alias-bg-base,Canvas)}' +
+        '.simpfun-onboard-backdrop{position:absolute;inset:0;z-index:8;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--dsw-alias-overlay-fill,rgba(0,0,0,.45))}' +
         '.simpfun-hero{display:flex;flex-direction:column;gap:8px;min-width:0}' +
         '.simpfun-hero h1{margin:0;font-size:22px;color:var(--dsw-alias-label-primary,#1f2328)}' +
         '.simpfun-hero-id{margin:0;font-size:13px;color:var(--dsw-alias-label-secondary,#5c6570)}' +
@@ -345,8 +377,43 @@ window.__ModuleLoader__.load({
       return { snap, setSnap };
     }
 
+    /** 首访引导锁定的强制阅读时长（毫秒）；期间「我已理解」不可点击。 */
+    const ONBOARD_LOCK_MS = 10000;
+
+    /** 首访三步引导弹窗：强制遮罩冻结插件界面全部交互；阅读满 10 秒后「我已理解」解锁，
+     *  点击写入标记并关闭（localStorage 不可用则每次显示）。 */
+    function OnboardingCard({ t, onClose }) {
+      const [remaining, setRemaining] = useState(() => Math.ceil(ONBOARD_LOCK_MS / 1000));
+      useEffect(() => {
+        if (remaining <= 0) return undefined;
+        const timer = setTimeout(() => setRemaining(r => r - 1), 1000);
+        return () => clearTimeout(timer);
+      }, [remaining]);
+      return h('div', {
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': t('onbTitle'),
+        className: 'simpfun-onboard-backdrop',
+      },
+      h('div', { style: { ...cardStyle, maxWidth: 640, width: '100%', margin: 0, padding: '20px 24px', gap: 10, background: 'var(--dsw-alias-bg-layer-2,Canvas)' } },
+        h('h4', { style: { ...sectionTitleStyle, fontSize: 15 } }, t('onbTitle')),
+        h('p', { style: { ...hintStyle, fontSize: 13, lineHeight: 1.7 } }, t('onbStep1')),
+        h('p', { style: { ...hintStyle, fontSize: 13, lineHeight: 1.7 } }, t('onbStep2')),
+        h('p', { style: { ...hintStyle, fontSize: 13, lineHeight: 1.7 } }, t('onbStep3')),
+        h('div', { style: rowStyle },
+          h('button', {
+            type: 'button',
+            style: primaryButton,
+            disabled: remaining > 0,
+            onClick: onClose,
+          }, remaining > 0 ? `${t('onbDone')}（${remaining} 秒后可点击）` : t('onbDone')),
+        ),
+      ),
+      );
+    }
+
     /** 账号卡：欢迎区 + 账号概览 + 状态行 + 页内登录表单（零弹窗）/登出按钮。 */
-    function AccountCard({ t, op, setOp, overviewAccount, overviewStatus }) {
+    function AccountCard({ t, op, setOp, overviewAccount, overviewStatus, onLoggedOut, onLoginStateChange }) {
       const [msg, setMsg] = useState(null);
       const [confirmLogout, setConfirmLogout] = useState(false);
       const [formMode, setFormMode] = useState(false);
@@ -379,6 +446,8 @@ window.__ModuleLoader__.load({
         previousStatus.current = status;
         const identity = value => value.state === 'absent' ? '' : JSON.stringify([value.uid ?? null, value.username ?? null]);
         if ((previous && identity(previous) !== identity(status)) || (status.state === 'valid' && previous?.state !== 'valid')) {
+          // 登录态翻转（含未登录→已登录）：通知主页重拉总览投影，顶部 chips/身份行即时跟随。
+          if (onLoginStateChange) onLoginStateChange(status.state);
           invalidateLogin();
           setOp(null);
           setPasswd('');
@@ -650,6 +719,8 @@ window.__ModuleLoader__.load({
             // 乐观更新：登出成功即刻回到未登录视图（不等下一轮 3s 轮询）。
             setSnap({ ok: true, state: 'absent', username: null, uid: null, statusDetail: null, lastCheckedAt: null });
             setMsg(t('logoutDone'));
+            // 同步丢弃主页总览投影（积分/身份行/实例列表），避免登出后残留旧账号数据。
+            if (onLoggedOut) onLoggedOut();
           } else {
             setMsg((body && body.error) || t('reqFailed'));
           }
@@ -1129,6 +1200,12 @@ window.__ModuleLoader__.load({
                   onClick: () => void onRefreshInstances(),
                 }, t('gInstRefresh')),
               ),
+              h('p', { style: hintStyle }, instances.status === 'unavailable' && instances.reason === 'auth'
+                ? t('gPruneHintAuth')
+                : t('gPruneHint')),
+              instances.status === 'ready' && instances.pruned > 0
+                ? h('p', { style: msgStyle }, t('gPruneDone').replace('{n}', String(instances.pruned)))
+                : null,
               instances.status === 'ready' && fetchedInstances.length
                 ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
                   fetchedInstances.map((ins) => grantCheckbox(`terminal:exec:${ins.id}`, ins.name || null)))
@@ -1543,6 +1620,8 @@ window.__ModuleLoader__.load({
       const [tab, setTab] = useState(TAB_INSTANCES);
       const [op, setOp] = useState(null);
       const [detailId, setDetailId] = useState(null);
+      // 首访引导：惰性初始化读 localStorage 标记（读取失败降级为每次显示）。
+      const [showOnboarding, setShowOnboarding] = useState(() => !readOnboarded());
       const sequence = useRef(0);
       const controllers = useRef(new Set());
       const locked = useRef(false);
@@ -1646,7 +1725,17 @@ window.__ModuleLoader__.load({
         { key: TAB_SETTINGS, label: t('tabOther') },
       ];
       return h('section', { className: 'simpfun-page simpfun-home', style: { color: TOKEN.text } },
-        h(AccountCard, { t, op, setOp, overviewAccount: account, overviewStatus: heroStatus }),
+        showOnboarding ? h(OnboardingCard, {
+          t,
+          onClose: () => { markOnboarded(); setShowOnboarding(false); },
+        }) : null,
+        h(AccountCard, { t, op, setOp, overviewAccount: account, overviewStatus: heroStatus,
+          onLoggedOut: () => {
+            // 先作废在途总览刷新（迟到的 valid 响应不得把刚清空的投影写回），再清投影。
+            cancel();
+            setData({ account: { ok: false, reason: 'auth' }, instances: { ok: false, reason: 'auth' } });
+          },
+          onLoginStateChange: (state) => { if (state === 'valid') void refresh(); } }),
         h('div', { role: 'tablist', 'aria-label': t('overview'), className: 'simpfun-tabs' },
           ...tabs.map(item => h('button', {
             key: item.key,

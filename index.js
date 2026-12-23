@@ -20,9 +20,11 @@ import { registerLogin } from './src/login-flow.js';
 /**
  * 注入的 DSH 能力服务（内核职责所需；工具侧服务由预设入口声明）。
  * credentials/authorization：凭据读写与登录流；connection：设置页免 LLM 端点
- * （api/simpfun.* 精确路由，共享 /api 通道）；webServer：登录页路由与对外 URL。
+ * （api/simpfun.* 精确路由，共享 /api 通道）；webServer：登录页路由与对外 URL；
+ * configEditor：设置页清理与登出清空 autoApprovedOperations 的写回通道
+ * （与预设入口同一宿主服务；缺失时 findConfigEntry 返回 undefined，清理静默降级）。
  */
-export const inject = ['credentials', 'authorization', 'connection', 'webServer'];
+export const inject = ['credentials', 'authorization', 'connection', 'webServer', 'configEditor'];
 
 /** 配置 schema（默认值钉死）；字段均 .volatile()，设置页表单按此提供免 LLM 配置编辑。 */
 export const Config = Schema.object({
