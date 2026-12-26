@@ -46,59 +46,49 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** 实例列表模块级缓存（60 秒 TTL + 在途去重；刷新按钮强制重取）。 */
-    let instancesCache = { at: 0, data: null };
-    let instancesInFlight = null;
-
-    async function loadInstances(force) {
+    /** 授权列表缓存随设置页换号重建，旧请求只会更新旧缓存。 */
+    async function loadInstances(cache, force) {
       const now = Date.now();
-      if (!force && instancesCache.data && now - instancesCache.at < INSTANCES_TTL_MS) {
-        return instancesCache.data;
-      }
-      if (!force && instancesInFlight) return instancesInFlight;
-      const request = (async () => {
+      if (cache.pending) return cache.pending;
+      if (!force && cache.data && now - cache.at < INSTANCES_TTL_MS) return cache.data;
+      cache.pending = (async () => {
         try {
-          const res = await fetch(INSTANCES_URL, { headers: { accept: 'application/json' } });
-          const body = await res.json().catch(() => null);
+          const { body } = await fetchJsonWithTimeout(INSTANCES_URL, { headers: { accept: 'application/json' } });
           if (body && body.ok && Array.isArray(body.instances)) {
-            // pruned 为本次请求附带的一次性清理计数（无则为 0，不渲染提示）。
-            instancesCache = { at: now, data: { status: 'ready', instances: body.instances,
-              pruned: typeof body.pruned === 'number' && body.pruned > 0 ? body.pruned : 0 } };
-          } else {
-            const reason = body && body.reason === 'auth' ? 'auth' : body && body.reason === 'api' ? 'api' : 'api';
-            instancesCache = { at: now, data: { status: 'unavailable', reason, msg: body && typeof body.msg === 'string' ? body.msg : '' } };
+            return { status: 'ready', instances: body.instances, pruned: Number(body.pruned) || 0 };
           }
+          return { status: 'unavailable', reason: body?.reason === 'auth' ? 'auth' : 'api',
+            msg: typeof body?.msg === 'string' ? body.msg : '' };
         } catch {
-          instancesCache = { at: now, data: { status: 'unavailable', reason: 'network', msg: '' } };
+          return { status: 'unavailable', reason: 'network', msg: '' };
         }
-        return instancesCache.data;
       })();
-      instancesInFlight = request;
       try {
-        return await request;
+        cache.data = await cache.pending;
+        cache.at = now;
+        return cache.data;
       } finally {
-        instancesInFlight = null;
+        cache.pending = null;
       }
     }
 
     const zh = {
-      nav: '简幻欢', overview: '简幻欢主页', welcome: '欢迎使用简幻欢！',
+      nav: '简幻欢', overview: '简幻欢主页', welcome: '简幻欢助手',
       onbTitle: '三步开始使用',
-      onbStep1: '① 在下方账号卡登录简幻欢账号——终端、文件操作等需登录后使用。',
-      onbStep2: '② 新建对话，Agent 预设选择「简幻欢助手」——插件工具仅在该预设中可用。',
-      onbStep3: '③ 开始对话：文件管理、终端命令、智能问答、问题排查。',
+      onbStep1: '登录简幻欢账号，查看实例并管理文件。',
+      onbStep2: '新建对话，在 Agent 预设中选择「简幻欢助手」。仅此预设可使用插件工具。',
+      onbStep3: '在对话中描述需求，例如「帮我排查服务器启动失败的原因」。',
       onbDone: '我已理解',
       tabInstances: '实例', tabTransfer: '文件传输', tabOther: '设置',
-      myInstances: '我的实例', refresh: '刷新', updated: '数据更新时间',
-      filterState: '全部状态', sort: '排序', sortName: '按名称', sortExpiry: '按到期日',
-      unknown: '未知', startupState: '启动状态', emptyInstances: '暂无匹配实例。', cooldown: '请求冷却中，请等待',
+      refresh: '刷新', updated: '更新于', search: '搜索实例名称或 ID',
+      filterState: '全部状态', sort: '排序', sortName: '按名称', sortId: '按实例 ID',
+      unknown: '未知', emptyInstances: '没有符合条件的实例', cooldown: '请求过于频繁，请稍后刷新。',
       detailEntry: '详情', detailId: '实例 ID', detailUuid: '故障排错 ID',
-      detailDisk: '磁盘占用', detailTraffic: '上行流量', detailImage: '镜像类型', detailKind: '当前实例类型',
-      detailPorts: '实例端口', detailAccess: '访问地址', detailAccessPort: '端口', detailPortDefault: '（默认）',
-      detailLoading: '加载中…', detailFailed: '获取失败', detailClose: '关闭',
+      detailDisk: '磁盘已用', detailTraffic: '上行流量剩余', detailImage: '镜像类型', detailKind: '实例类型',
+      detailPorts: '实例端口', detailAccess: '访问地址', detailAccessPort: '访问端口', detailPortDefault: '（默认）',
+      detailLoading: '加载中…', detailFailed: '获取失败',
       detailCopy: '复制', detailCopied: '已复制', detailCopyError: '复制失败',
-      accountTitle: '账号',
-      configTitle: '配置',
+      accountTitle: '简幻欢账号',
       login: '登录简幻欢',
       logout: '退出登录',
       logoutConfirm: '再点一次确认登出',
@@ -108,16 +98,17 @@ window.__ModuleLoader__.load({
       stateBlocked: '凭据被平台拒绝',
       stateUnknown: '凭据状态未知',
       stateLoading: '读取中…',
+      stateUnavailable: '状态读取失败，正在重试…',
       lastChecked: '上次校验',
       never: '—',
-      loginHint: '终端、文件操作等需登录后使用。',
+      loginHint: '登录后可管理文件、执行终端命令。',
       loginInProgress: '已有登录流程在等待输入：请在下方表单完成提交。',
       fUsername: '账号（用户名）',
       fPasswd: '密码',
       submitLogin: '登录',
       cancelLogin: '取消',
       waitingFlow: '正在等待登录流程就绪…',
-      credentialRotation: '检测到凭据已失效：请重新输入账号密码完成轮换。',
+      credentialRotation: '请重新输入账号和密码。',
       alreadyLoggedIn: '已经登录，无需重复操作。',
       logoutDone: '已退出登录并清除本机凭据、SFTP 缓存与免审批授权名单。',
       reqFailed: '请求失败，请稍后重试。',
@@ -142,181 +133,301 @@ window.__ModuleLoader__.load({
       badNumber: '数值字段格式不正确：',
       badNumberRange: '数值超出允许范围：',
       fDocsOnlineBase: '在线维基地址',
-      fRequestTimeoutMs: 'API 超时',
+      fRequestTimeoutMs: 'API 请求超时',
       fCheckIntervalMs: '登录检查间隔',
-      fAutoApprovedOperations: '免审批操作项',
+      fAutoApprovedOperations: '免审批操作',
       fSftpMaxConcurrentTransfers: '并发传输上限',
       fSftpBatchMaxFiles: '单批文件数上限',
-      fSftpBatchMaxMB: '单批大小上限（MB）',
-      fSftpReadMaxKB: '读回内容上限（KB）',
-      fSftpUploadWriteConcurrency: '单文件并行写入数',
-      fSftpUploadChunkSizeBytes: '单文件写入块大小（字节）',
-      fSftpDownloadReadConcurrency: '单文件下载读并发',
+      fSftpBatchMaxMB: '单批大小上限',
+      fSftpReadMaxKB: '读回内容上限',
+      fSftpUploadWriteConcurrency: '单文件上传并发数',
+      fSftpUploadChunkSizeBytes: '上传分块大小',
+      fSftpDownloadReadConcurrency: '单文件下载并发数',
       fSftpWalkCap: '目录展开条目上限',
-      fLocalFileRoots: '本地文件根目录（逗号分隔）',
-      gActionOps: '实例操作（simpfun_action）',
-      gSftpOps: 'SFTP 文件操作（变更类）',
-      gTerminalOps: '终端实例授权',
+      fLocalFileRoots: '本地文件根目录',
+      gActionOps: '实例操作', gSftpOps: 'SFTP 文件操作', gTerminalOps: '终端实例',
       gPruneDone: '已自动移除 {n} 项失效授权。',
-      gPruneHint: '失效实例的授权会在打开本页时自动移除。',
-      gPruneHintAuth: '登录简幻欢后，打开本页将自动移除失效实例的授权。',
-      gTerminalEmpty: '暂无实例授权：在终端卡片选择「总是允许」生成；可在此取消勾选撤销。',
-      gExtraOps: '其他自定义 id（保留未知条目，不会被静默清除）',
-      gGrantPlaceholder: '手动添加 id（如 terminal:exec:12345）',
-      gGrantAdd: '添加',
-      gInstRefresh: '刷新列表',
-      gInstLoading: '实例列表获取中…',
-      gInstAuth: '未登录或登录失效，请登录后使用。',
-      gInstApi: '实例列表获取失败：可手动添加 id。',
-      gInstNetwork: '实例列表获取失败（网络不可用）：可手动添加 id。',
-      gInstUnsupported: '当前设置页环境无法获取实例列表：可手动添加 id。',
-      gInstEmpty: '当前账号暂无实例。',
-      gInstStale: '不在当前实例列表（可能已删除）：可取消勾选撤销。',
-      hDocsOnlineBase: '在线维基索引文档地址，默认：https://legacy.simpdoc.top/llms.txt。',
-      hRequestTimeoutMs: 'API 请求超时，单位为毫秒；非正数表示不设超时。',
-      hCheckIntervalMs: '凭据有效性检查间隔，单位为毫秒；非正数停用周期检查。',
-      hAutoApprovedOperations: '选择对应操作项。',
-      hSftpBatchMaxFiles: '受限模式下单次批量传输允许处理的文件数量上限（单文件计为一项，超出在预检阶段拒绝且远程零写入）；Full access 不受此插件门槛限制。',
-      hSftpBatchMaxMB: '受限模式下单次批量传输允许处理的总大小上限，单位为 MB（单文件同样受限，超出在预检阶段拒绝；下载按远端大小预检并逐字节计数）；Full access 不受此插件门槛限制。',
-      hSftpMaxConcurrentTransfers: 'SFTP 同时使用的连接数上限，默认 4，最小 1。上传、下载、删除会在批内复用连接，名额用尽时排队等待。',
-      hSftpReadMaxKB: 'SFTP read 单次读回内容的大小上限，单位 KB，范围 1–1024（默认 128）。超出会提示改用 download 操作；行数上限固定 1000。',
-      hSftpUploadWriteConcurrency: '单个上传文件保持的并行 SFTP WRITE 请求数，范围 1–256（默认 64）。提高可改善高延迟网络吞吐，过高可能被远端限制。',
-      hSftpUploadChunkSizeBytes: '单个 SFTP WRITE 块大小，单位字节，范围 1024–1048576（默认 32768）。部分 SFTP 服务对非默认块大小兼容性较差，失败时会回退串行模式。',
-      hSftpDownloadReadConcurrency: '单个下载文件保持的并行 SFTP READ 请求数，范围 1–32（默认 8）。下载按 32 KiB 分片乱序写入本地临时文件，提高可改善高延迟网络的下载吞吐，过高可能被远端限制。',
-      hSftpWalkCap: '批量上传/下载目录时，目录树展开的条目数量上限，范围 1–1000000（默认 100000）。超限会在审批前拒绝并提示缩小目录范围。',
-      hLocalFileRoots: '受限模式下上传/下载允许访问的本地目录，逗号分隔；留空使用内置工作区、桌面和下载目录。目录外的文件/目录仍可经一次性授权卡上传（仅授权本次，不写入名单）。Full access 不受这些插件目录限制。',
+      gPruneHint: '打开设置时自动移除失效实例的授权。',
+      gPruneHintAuth: '登录后再次打开设置，系统将自动移除失效实例的授权。',
+      gExtraOps: '其他授权',
+      gGrantPlaceholder: '输入操作 ID，如 terminal:exec:12345',
+      gGrantAdd: '添加', gInstRefresh: '刷新列表', gInstLoading: '正在获取实例…',
+      gInstAuth: '登录后可查看实例。', gInstApi: '无法获取实例，可手动添加 ID。',
+      gInstNetwork: '网络不可用，可手动添加 ID。', gInstUnsupported: '当前环境无法获取实例，可手动添加 ID。',
+      gInstEmpty: '当前账号暂无实例。', gInstStale: '不在当前列表，取消勾选可撤销',
+      hDocsOnlineBase: '填写索引文件的完整 HTTPS 地址，不包含账号或密码。',
+      hRequestTimeoutMs: '设为 0 或负数时，请求不设超时。',
+      hCheckIntervalMs: '设为 0 或负数时，停止定期检查登录状态。',
+      hAutoApprovedOperations: '勾选并保存后，以下操作在受限模式下无需再次审批，所有会话共享。取消勾选并保存即可撤销。',
+      hSftpMaxConcurrentTransfers: '上传、下载和删除共享连接，超出时排队。建议设置为 1–4。',
+      hSftpBatchMaxFiles: '受限模式下，单次传输超出此数量会在传输前停止。',
+      hSftpBatchMaxMB: '受限模式下，单个文件和整批文件的总大小均受此限制。',
+      hSftpReadMaxKB: '可填 1–1024。一次最多读取 1000 行，较大的文件请下载。',
+      hSftpUploadWriteConcurrency: '可填 1–256。增大并发数可改善高延迟网络下的速度，也会增加资源占用。',
+      hSftpUploadChunkSizeBytes: '可填 1024–1048576 字节。服务器不兼容时会回退到串行上传。',
+      hSftpDownloadReadConcurrency: '可填 1–32。按 32 KiB 分块读取，并发过高可能受服务器限制。',
+      hSftpWalkCap: '可填 1–1000000。目录上传或下载超限时，请缩小目录范围。',
+      hLocalFileRoots: '用逗号或换行分隔路径。留空时允许访问工作区、桌面和下载目录。受限模式下，上传其他路径的文件需单次授权。Full access 不受此限制。',
     };
 
-    /** 样式 token（带回退：token 改名只降级不破渲染；全部消费宿主 DSW 主题）。 */
-    const TOKEN = {
-      text: 'var(--dsw-alias-label-primary,#1f2328)',
-      text2: 'var(--dsw-alias-label-secondary,#5c6570)',
-      text3: 'var(--dsw-alias-label-tertiary,#8b93a1)',
-      dimmed: 'var(--dsw-alias-label-dimmed,#8b93a1)',
-      brand: 'var(--dsw-alias-brand-primary,#4f6ef7)',
-      link: 'var(--dsw-alias-link,#4f6ef7)',
-      hover: 'var(--dsw-alias-interactive-bg-hover,#2631481f)',
-      card: 'var(--dsw-alias-settings-card-fill,#f3f4f6)',
-      cardStroke: 'var(--dsw-alias-settings-card-stroke,#d9dce1)',
-      radius: 'var(--dsw-radius-sm,8px)',
+    // 宿主仅提供 React，图标与插画随客户端加载，不依赖外部资源。
+    const icons = {
+      layers: 'M12 3 2 8l10 5 10-5-10-5ZM2 12l10 5 10-5M2 16l10 5 10-5',
+      server: 'M5 3h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm0 11h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2ZM7 6.5h.1M7 17.5h.1M15 6.5h2M15 17.5h2',
+      transfer: 'M7 20V4m-5 5 5-5 5 5m5-5v16m-5-5 5 5 5-5',
+      settings: 'M10 2h4l.7 2.5 2 .9 2.4-1.1 2.3 3.4-1.8 2 .3 2.3-.3 2.3 1.8 2-2.3 3.4-2.4-1.1-2 .9L14 22h-4l-.7-2.5-2-.9-2.4 1.1-2.3-3.4 1.8-2-.3-2.3.3-2.3-1.8-2 2.3-3.4 2.4 1.1 2-.9L10 2ZM15.3 12a3.3 3.3 0 1 0-6.6 0 3.3 3.3 0 0 0 6.6 0',
+      login: 'M14 4h5a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-5M3 12h13m-5-5 5 5-5 5',
+      logout: 'M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5M8 12h13m-5-5 5 5-5 5',
+      coin: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 7l1.6 3.3 3.6.5-2.6 2.5.6 3.7-3.2-1.7L8.8 17l.6-3.7-2.6-2.5 3.6-.5L12 7Z',
+      gem: 'M6 4h12l4 6-10 11L2 10l4-6ZM2 10h20M10 4l-2 6 4 11 4-11-2-6',
+      check: 'M5 12l4 4L19 6',
+      shield: 'M12 2 4 5v6q0 7 8 11 8-4 8-11V5l-8-3ZM8.5 12l2.4 2.4 4.8-5',
+      user: 'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21v-1a6 5 0 0 1 6-5h4a6 5 0 0 1 6 5v1',
+      search: 'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5',
+      refresh: 'M21 10a9 9 0 0 0-15-5L3 8m0-5v5h5m-5 6a9 9 0 0 0 15 5l3-3m0 5v-5h-5',
+      sort: 'M3 5h11M3 11h8M3 17h5M17 7v13m-4-4 4 4 4-4',
+      filter: 'M3 4h18l-7 9v6l-4 2v-8L3 4Z',
+      right: 'm9 5 7 7-7 7',
+      close: 'M6 6l12 12M6 18 18 6',
+      copy: 'M9 9h12v12H9zM15 5V3H3v12h2',
+      clock: 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 6v6l4 2',
+      cpu: 'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3',
+      ram: 'M2 5h20v12H2zM6 9v4m4-4v4m4-4v4m4-4v4M5 17v3m5-3v3m4-3v3m5-3v3',
+      disk: 'M2 13h20v6H2zM2 13l4-9h12l4 9M6 16h.1M10 16h.1',
+      reset: 'M3 5v6h6M3 11a9 9 0 1 1 2 7',
     };
 
-    const cardStyle = {
-      background: TOKEN.card,
-      borderRadius: TOKEN.radius,
-      padding: '12px 14px',
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 8,
-    };
-    const sectionTitleStyle = { fontSize: 13, fontWeight: 600, color: TOKEN.text, margin: 0 };
-    const rowStyle = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' };
-    const hintStyle = { fontSize: 12, color: TOKEN.text3, lineHeight: 1.6, margin: 0 };
-    const msgStyle = { fontSize: 12, lineHeight: 1.6, margin: 0 };
-    const inputStyle = {
-      font: 'inherit',
-      fontSize: 13,
-      color: TOKEN.text,
-      background: 'transparent',
-      border: '1px solid var(--dsw-alias-border-primary,#87909c)',
-      borderRadius: 6,
-      padding: '4px 8px',
-      minWidth: 0,
-    };
-    /** 下拉框颜色由 simpfun-select 类按主题成对提供，这里只保留布局。 */
-    const selectStyle = {
-      font: 'inherit',
-      fontSize: 13,
-      borderRadius: 6,
-      padding: '4px 24px 4px 8px',
-      minWidth: 0,
-    };
-    const buttonBase = {
-      font: 'inherit',
-      fontSize: 13,
-      cursor: 'pointer',
-      borderRadius: 6,
-      padding: '4px 12px',
-      border: 'none',
-    };
-    const primaryButton = {
-      ...buttonBase,
-      color: 'var(--dsw-alias-label-primary-foreground,#fff)',
-      background: 'var(--dsw-alias-button-primary-fill,#4f6ef7)',
-    };
-    const secondaryButton = { ...buttonBase, color: TOKEN.text2, background: 'transparent', border: '1px solid ' + TOKEN.hover };
-    const detailCopyButton = {
-      font: 'inherit',
-      fontSize: 11,
-      cursor: 'pointer',
-      borderRadius: 5,
-      padding: '1px 8px',
-      marginLeft: 6,
-      color: TOKEN.text2,
-      background: 'transparent',
-      border: '1px solid ' + TOKEN.hover,
-    };
-    /** 刷新按钮颜色由 simpfun-refresh 类按主题成对提供，这里只保留布局。 */
-    const refreshButtonStyle = {
-      font: 'inherit',
-      fontSize: 13,
-      cursor: 'pointer',
-      borderRadius: 6,
-      padding: '4px 12px',
-    };
+    function icon(name, size = 16) {
+      return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+        strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+      h('path', { d: icons[name] }));
+    }
 
-    /** 注入操作锁定覆盖层样式（幂等）：覆盖所在卡片拦截点击 + 环形加载动画。 */
+    function ServerArt() {
+      return h('svg', { className: 'simpfun-art', viewBox: '0 0 310 148', 'aria-hidden': true, fill: 'none' },
+        h('g', { stroke: 'currentColor', strokeWidth: 1.4, opacity: .32 },
+          h('path', { d: 'M-12 62h64l91 52m-116 26 68-39 48 26m-82-94 24 14h46M177 100l82-48h61M200 88l76 43h42M212 75l42 24 64-37M213 31l38-22h57' }),
+          ...[[52,62],[61,33],[259,52],[276,131],[254,99],[95,101],[251,9]].map(([cx,cy]) =>
+            h('circle', { key: cx, cx, cy, r: 3.5, fill: 'currentColor' }))),
+        h('path', { fill: '#487bfd', opacity: .16, d: 'm91 108 80-43 80 43-80 43z' }),
+        ...[44,22,0].map((y, index) => h('g', { key: y, transform: 'translate(0 ' + y + ')' },
+          h('path', { fill: '#315edf', d: 'm112 43 59 31 59-31v14q0 4-4 6l-51 27q-4 2-8 0l-51-27q-4-2-4-6Z' }),
+          h('path', { fill: '#709fff', d: 'm112 43 59 31v17l-4-1-51-27q-4-2-4-6Z' }),
+          h('path', { fill: index === 2 ? '#f4fbff' : '#c3dbff', d: 'm116 38 50-26q5-3 10 0l50 26q8 4 0 9l-50 26q-5 3-10 0l-50-26q-8-5 0-9Z' }),
+          h('path', { stroke: '#dbeafe', strokeLinecap: 'round', strokeWidth: 3, d: 'm121 57 22 11' }),
+          h('path', { stroke: '#78f3de', strokeWidth: 3.5, strokeLinecap: 'round', d: 'M212 63v1m7-5v1' }))),
+        h('path', { fill: '#5587ff', d: 'm148 42 23-12 23 12-23 12Z' }),
+        h('path', { stroke: '#b3d1ff', strokeWidth: 2, d: 'm144 42 27 14 27-14' }));
+    }
+
+    /** 样式只作用于插件页面。跟随 DSW 主题，按实际插槽宽度调整布局。 */
     function ensureOverlayStyle() {
-      if (typeof document === 'undefined') return;
-      if (document.getElementById('simpfun-agent-overlay-style')) return;
+      if (typeof document === 'undefined' || document.getElementById('simpfun-agent-overlay-style')) return;
       const el = document.createElement('style');
       el.id = 'simpfun-agent-overlay-style';
-      el.textContent =
-        '@keyframes simpfun-spin{to{transform:rotate(360deg)}}' +
-        '.simpfun-spinner{width:20px;height:20px;border:3px solid var(--dsw-alias-border-l1,GrayText);' +
-        'border-top-color:var(--dsw-alias-brand-primary,#4f6ef7);border-radius:50%;' +
-        'animation:simpfun-spin .8s linear infinite;flex:none}' +
-        '.simpfun-overlay{position:absolute;inset:0;z-index:5;display:flex;align-items:center;' +
-        'justify-content:center;gap:8px;background:var(--dsw-alias-bg-layer-2,Canvas);opacity:.94;cursor:progress;user-select:none}';
-      el.textContent +=
-        '.simpfun-page{color-scheme:inherit;overflow-wrap:anywhere}' +
-        '.simpfun-page button:disabled{opacity:.55;cursor:not-allowed}' +
-        '.simpfun-page :is(button,input,select):focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#4f6ef7);outline-offset:2px}' +
-        '.simpfun-page button:not(.simpfun-refresh):hover:enabled{filter:brightness(.94)}' +
-        '.simpfun-refresh{appearance:none;-webkit-appearance:none;color:var(--dsw-alias-label-primary-foreground,#fff) !important;background:var(--dsw-alias-button-primary-fill,#4f6ef7) !important;background-image:none !important;border:1px solid var(--dsw-alias-button-primary-fill,#4f6ef7) !important;box-shadow:none !important}' +
-        '.simpfun-refresh:hover:enabled{filter:brightness(.94)}' +
-        '.simpfun-refresh:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,Highlight);outline-offset:2px}' +
-        '.simpfun-refresh:disabled{color:var(--dsw-alias-label-dimmed,GrayText) !important;background:var(--dsw-alias-interactive-bg-disabled,Canvas) !important;background-image:none !important;border-color:var(--dsw-alias-border-l1,GrayText) !important;cursor:not-allowed}' +
-        '.simpfun-select{color-scheme:inherit;color:var(--dsw-alias-label-primary,CanvasText) !important;background:var(--dsw-alias-bg-layer-2,Canvas) !important;border:1px solid var(--dsw-alias-border-primary,GrayText) !important}' +
-        '.simpfun-select:hover:enabled{border-color:var(--dsw-alias-brand-primary,Highlight) !important}' +
-        '.simpfun-select:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,Highlight);outline-offset:2px}' +
-        '.simpfun-select:disabled{color:GrayText !important;cursor:not-allowed}' +
-        '.simpfun-select option{color:CanvasText;background:Canvas}' +
-        '.simpfun-page input{box-sizing:border-box}' +
-        '.simpfun-home{position:relative;display:flex;flex-direction:column;gap:16px;min-width:0;background:var(--dsw-alias-bg-base,Canvas)}' +
-        '.simpfun-onboard-backdrop{position:absolute;inset:0;z-index:8;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--dsw-alias-overlay-fill,rgba(0,0,0,.45))}' +
-        '.simpfun-hero{display:flex;flex-direction:column;gap:8px;min-width:0}' +
-        '.simpfun-hero h1{margin:0;font-size:22px;color:var(--dsw-alias-label-primary,#1f2328)}' +
-        '.simpfun-hero-id{margin:0;font-size:13px;color:var(--dsw-alias-label-secondary,#5c6570)}' +
-        '.simpfun-chips{display:flex;flex-wrap:wrap;gap:6px}' +
-        '.simpfun-chip{font-size:12px;color:var(--dsw-alias-label-secondary,#5c6570);background:var(--dsw-alias-settings-card-fill,#f3f4f6);border:1px solid var(--dsw-alias-settings-card-stroke,#d9dce1);border-radius:999px;padding:2px 10px}' +
-        '.simpfun-tabs{display:flex;gap:4px;border-bottom:1px solid var(--dsw-alias-border-l2,#d9dce1);overflow-x:auto}' +
-        '.simpfun-tab{font:inherit;font-size:13px;color:var(--dsw-alias-label-secondary,#5c6570);background:transparent;border:none;border-bottom:2px solid transparent;padding:6px 12px;cursor:pointer;flex:none}' +
-        '.simpfun-tab:hover:enabled{color:var(--dsw-alias-label-primary,#1f2328);background:var(--dsw-alias-interactive-bg-hover,#2631481f)}' +
-        '.simpfun-tab-active{color:var(--dsw-alias-brand-primary,#4f6ef7);border-bottom-color:var(--dsw-alias-brand-primary,#4f6ef7)}' +
-        '.simpfun-tab:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,Highlight);outline-offset:-2px}' +
-        '.simpfun-panel{display:flex;flex-direction:column;gap:10px;min-width:0}' +
-        '.simpfun-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px}' +
-        '.simpfun-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(280px,100%),1fr));gap:12px;min-width:0}' +
-        '.simpfun-card{background:var(--dsw-alias-settings-card-fill,#f3f4f6);border:1px solid var(--dsw-alias-settings-card-stroke,#d9dce1);border-radius:var(--dsw-radius-md,12px);box-shadow:var(--dsw-shadow-lv1,none);padding:12px 14px;display:flex;flex-direction:column;gap:6px;min-width:0}' +
-        '.simpfun-card strong{color:var(--dsw-alias-label-primary,#1f2328)}' +
-        '.simpfun-modal-backdrop{position:fixed;inset:0;z-index:6;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--dsw-alias-overlay-fill,rgba(0,0,0,.45))}' +
-        '.simpfun-modal{background:var(--dsw-alias-bg-layer-2,Canvas);color:var(--dsw-alias-label-primary,CanvasText);border:1px solid var(--dsw-alias-settings-card-stroke,#d9dce1);border-radius:var(--dsw-radius-md,12px);box-shadow:var(--dsw-shadow-lv1,none);max-height:80vh;max-width:560px;width:100%;overflow:auto;padding:12px 14px;display:flex;flex-direction:column;gap:8px;min-width:0;overflow-wrap:anywhere}' +
-        '.simpfun-spec-card{background:var(--dsw-alias-settings-card-fill,#f3f4f6);border:1px solid var(--dsw-alias-settings-card-stroke,#d9dce1);border-radius:var(--dsw-radius-sm,8px);padding:10px 12px;display:flex;flex-direction:column;align-items:flex-start;gap:6px}' +
-        '.simpfun-spec-point{font-size:13px;font-weight:600;line-height:1.5;margin:0;color:var(--dsw-alias-label-primary,#1f2328)}' +
-        '.simpfun-spec-badge{display:inline-block;font-size:11px;font-weight:600;line-height:18px;padding:0 6px;border-radius:4px;color:var(--dsw-alias-label-primary-foreground,#fff);background:var(--dsw-alias-button-primary-fill,#4f6ef7)}' +
-        '.simpfun-spec-line{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary,#5c6570)}' +
-        '@media (max-width: 720px){.simpfun-home{gap:12px}.simpfun-hero h1{font-size:19px}}';
+      el.textContent = `
+.simpfun-page {
+  --sf-text: var(--dsw-alias-label-primary, light-dark(#18243a, #ecf2ff));
+  --sf-muted: var(--dsw-alias-label-secondary, light-dark(#596b83, #afbed3));
+  --sf-base: var(--dsw-alias-bg-base, light-dark(#f6f8fc, #10151f));
+  --sf-panel: var(--dsw-alias-bg-layer-2, light-dark(#fff, #1b2230));
+  --sf-line: var(--dsw-alias-settings-card-stroke, light-dark(#dfe5ee, #374356));
+  --sf-field: color-mix(in srgb, var(--sf-line) 84%, var(--sf-muted));
+  --sf-blue: var(--dsw-alias-link, light-dark(#215adb, #8ab7ff));
+  --sf-soft: color-mix(in srgb, var(--sf-blue) 8%, var(--sf-panel));
+  --sf-ok: light-dark(#087655, #59e1b1);
+  --sf-alert: light-dark(#a55006, #ffbf70);
+  --sf-error: light-dark(#bb3434, #ff9999);
+  height: 100%; overflow: auto; scroll-padding-block: 12px 88px; background: var(--sf-base); color: var(--sf-text);
+  font: 14px/1.55 system-ui, "Microsoft YaHei", sans-serif; font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere; container: simpfun / inline-size;
+}
+.simpfun-page, .simpfun-page * { box-sizing: border-box; min-width: 0 }
+.simpfun-page :is(h1,p,dl,dd,ol) { margin: 0 }
+.simpfun-page svg { flex: none; vertical-align: middle }
+.simpfun-home { margin: auto; max-width: 1184px; padding: clamp(14px,3cqi,36px); position: relative }
+.simpfun-page :is(input,select,textarea,button):where(:not([type=checkbox])) {
+  margin: 0; border: 1px solid var(--sf-field); border-radius: 9px; padding: 8px 12px; min-height: 38px;
+  font: inherit; font-size: 13px; color: var(--sf-text); background: var(--sf-panel); max-width: 100%;
+}
+.simpfun-page :is(select,button) { cursor: pointer }
+.simpfun-page button, .simpfun-inline { display: inline-flex; align-items: center; justify-content: center; gap: 6px }
+.simpfun-page button { font-weight: 550; transition: background .15s, color .15s, border-color .15s }
+.simpfun-page :is(input,textarea)::placeholder { color: var(--sf-muted); opacity: .9 }
+.simpfun-page :is(input,textarea,select,button):hover:enabled { border-color: var(--sf-blue) }
+.simpfun-page button:hover:enabled { background: var(--sf-soft); color: var(--sf-blue) }
+.simpfun-page :focus-visible { outline: 2px solid var(--sf-blue); outline-offset: 2px }
+.simpfun-page :disabled { cursor: not-allowed; opacity: .62 }
+.simpfun-page .simpfun-primary { color: white; background: var(--dsw-alias-button-primary-fill,#2864e8); border-color: transparent; padding-inline: 17px }
+.simpfun-page .simpfun-primary:hover:enabled { color: white; background: #174fc8 }
+.simpfun-page .simpfun-plain, .simpfun-page .simpfun-link { color: var(--sf-muted); background: transparent; border-color: transparent; padding: 4px 7px; min-height: 32px }
+.simpfun-page .simpfun-link { color: var(--sf-blue) }
+.simpfun-page :is(.simpfun-plain,.simpfun-link):hover:enabled { border-color: transparent }
+.simpfun-page .simpfun-danger { background: var(--sf-error); color: var(--sf-panel); border-color: transparent }
+.simpfun-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
+.simpfun-page .simpfun-end { margin-left: auto }
+.simpfun-muted { color: var(--sf-muted); font-size: 13px }
+.simpfun-message { padding: 10px 14px; background: var(--sf-soft); border-radius: 9px; font-size: 13px }
+.simpfun-error { color: var(--sf-error) }
+.simpfun-top { justify-content: space-between; margin-bottom: 20px; gap: 10px }
+.simpfun-top h1 { font-size: 22px; line-height: 1.3; font-weight: 700; letter-spacing: .02em; gap: 10px }
+.simpfun-logo,.simpfun-server-icon,.simpfun-avatar { display: grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 11px; background: var(--sf-soft); color: var(--sf-blue) }
+.simpfun-logo { color: white; background: linear-gradient(135deg,#568fff,#2156db); width: 35px; height: 35px; border-radius: 10px }
+.simpfun-account { position: relative; display: grid; gap: 12px }
+.simpfun-banner {
+  position: relative; isolation: isolate; border-radius: 16px; overflow: hidden;
+  display: flex; align-items: center; gap: 18px clamp(24px,5cqi,70px); flex-wrap: wrap;
+  background: linear-gradient(108deg,var(--sf-soft),color-mix(in srgb,var(--sf-blue) 15%,var(--sf-panel)));
+  border: 1px solid color-mix(in srgb,var(--sf-blue) 20%,var(--sf-panel));
+  min-height: 148px; padding: 24px 26% 24px clamp(16px,3cqi,34px);
+}
+.simpfun-art { position: absolute; right: 0; top: 50%; transform: translateY(-50%); width: 28%; max-height: 92%; color: var(--sf-blue); z-index: -1 }
+.simpfun-avatar { width: 54px; height: 54px; background: var(--sf-panel); border: 1px solid var(--sf-line); border-radius: 50%; color: var(--sf-blue) }
+.simpfun-profile { display: flex; align-items: center; gap: 16px; flex: 1 1 225px }
+.simpfun-name { font-size: 20px; font-weight: 700 }
+.simpfun-profile .simpfun-muted { margin-top: 5px }
+.simpfun-balances { display: flex; flex: 1 1 200px; gap: 16px }
+.simpfun-balances > div { padding-left: clamp(16px,3cqi,38px); border-left: 1px solid color-mix(in srgb,var(--sf-blue) 18%,transparent); flex: 1 }
+.simpfun-balances dd { font-size: 24px; font-weight: 650; line-height: 1.3; margin-top: 4px }
+.simpfun-balances svg { color: var(--sf-blue) }
+.simpfun-balances div:first-child svg { color: light-dark(#bb7100,#ffc15c) }
+.simpfun-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 550; border-radius: 20px; padding: 4px 10px; color: var(--sf-muted); background: color-mix(in srgb,currentColor 10%,var(--sf-panel)) }
+.simpfun-status:before { content: ""; width: 7px; height: 7px; flex: none; border-radius: 50%; background: currentColor }
+.simpfun-status[data-state=running] { color: var(--sf-ok) }
+.simpfun-status[data-state=pending] { color: var(--sf-alert) }
+.simpfun-status[data-state=error] { color: var(--sf-error) }
+.simpfun-login { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; flex: 1 1 100% }
+.simpfun-login label { flex: 1 1 180px; display: grid; gap: 6px }
+.simpfun-login p { flex-basis: 100% }
+@keyframes simpfun-spin { to { transform: rotate(360deg) } }
+.simpfun-spinner { width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--sf-line); border-top-color: var(--sf-blue); animation: simpfun-spin .8s linear infinite }
+.simpfun-overlay { position: absolute; inset: 0; background: color-mix(in srgb,var(--sf-panel) 93%,transparent); z-index: 2; border-radius: 14px; cursor: progress }
+.simpfun-tabs { display: flex; gap: 26px; border-bottom: 1px solid var(--sf-line); margin: 14px 0 20px }
+.simpfun-page .simpfun-tab { position: relative; font-size: 15px; background: transparent; padding: 14px 4px; border: 0; border-radius: 0; color: var(--sf-muted); gap: 8px }
+.simpfun-page .simpfun-tab:hover:enabled { background: transparent }
+.simpfun-page .simpfun-tab[aria-selected=true] { color: var(--sf-blue); font-weight: 650 }
+.simpfun-tab[aria-selected=true]:after { content: ""; position: absolute; height: 3px; background: currentColor; border-radius: 3px; inset: auto 0 -1px }
+.simpfun-count { border-radius: 8px; background: color-mix(in srgb,currentColor 10%,transparent); font-size: 12px; padding: 0 7px }
+.simpfun-panel { display: grid; gap: 16px }
+.simpfun-toolbar { gap: 10px }
+.simpfun-tool { position: relative; display: flex; align-items: center; color: var(--sf-muted) }
+.simpfun-tool svg { position: absolute; left: 12px; pointer-events: none }
+.simpfun-page .simpfun-tool :is(input,select) { padding-left: 36px; width: 100% }
+.simpfun-search { flex: 0 1 245px }
+.simpfun-feedback { margin-left: auto; gap: 14px }
+.simpfun-empty { display: grid; justify-items: center; text-align: center; gap: 12px; padding: 48px 12px; color: var(--sf-muted); border-radius: 14px; border: 1px dashed var(--sf-field) }
+.simpfun-empty svg { color: var(--sf-blue) }
+.simpfun-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(min(306px,100%),1fr)); gap: 16px }
+.simpfun-card,.simpfun-box { border-radius: 14px; background: var(--sf-panel); border: 1px solid var(--sf-line); box-shadow: 0 2px 5px #142c5005 }
+.simpfun-card { display: flex; flex-direction: column; gap: 20px; padding: 20px 20px 12px; transition: border-color .15s,box-shadow .15s }
+.simpfun-card:hover { border-color: color-mix(in srgb,var(--sf-blue) 45%,var(--sf-line)); box-shadow: 0 4px 14px #142c500a }
+.simpfun-card-top { display: flex; gap: 12px; align-items: flex-start }
+.simpfun-card-top strong { font-size: 16px; line-height: 1.4 }
+.simpfun-card-top .simpfun-status { margin-left: auto; flex: none; max-width: 44% }
+.simpfun-spec { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px }
+.simpfun-spec dt { color: var(--sf-muted); font-size: 12px; display: flex; gap: 6px; align-items: center }
+.simpfun-spec dd { margin-top: 4px; font-size: 16px; font-weight: 600 }
+.simpfun-card-foot { padding-top: 10px; border-top: 1px solid var(--sf-line); margin-top: auto }
+.simpfun-card-foot .simpfun-muted { flex: 1 }
+.simpfun-page .simpfun-card-foot .simpfun-link { padding-right: 0 }
+
+/* 表单与权限 */
+.simpfun-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px }
+.simpfun-field,.simpfun-grants { padding: 16px 20px; display: flex; flex-direction: column; gap: 8px }
+.simpfun-field label { font-weight: 600 }
+.simpfun-field.simpfun-wide,.simpfun-grants { grid-column: 1 / -1 }
+.simpfun-page .simpfun-field .simpfun-link { padding: 0; min-height: 24px; font-size: 12px }
+.simpfun-field input,.simpfun-field textarea { width: 100% }
+.simpfun-field textarea { resize: vertical; display: block; overflow-wrap: anywhere; field-sizing: content }
+.simpfun-input { position: relative; display: flex; align-items: center }
+.simpfun-page .simpfun-input input { padding-right: 105px }
+.simpfun-input span { position: absolute; right: 12px; pointer-events: none }
+.simpfun-page [aria-invalid=true] { border-color: var(--sf-error) }
+.simpfun-grants { gap: 0 }
+.simpfun-group { padding-block: 16px; border-top: 1px solid var(--sf-line); display: grid; gap: 12px; grid-template-columns: minmax(120px,18%) 1fr; align-items: start }
+.simpfun-group > .simpfun-muted { padding-top: 7px }
+.simpfun-choices { display: grid; grid-template-columns: repeat(auto-fill,minmax(min(190px,100%),1fr)); gap: 6px }
+.simpfun-choice { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 8px; cursor: pointer }
+.simpfun-choice:hover,.simpfun-choice:has(:checked) { background: var(--sf-soft) }
+.simpfun-choice input { flex: none; margin: 0; width: 16px; height: 16px; accent-color: #2563eb }
+.simpfun-choice small { display: block; font-size: 12px; color: var(--sf-muted) }
+.simpfun-custom input { flex: 1 1 220px }
+.simpfun-save { position: sticky; bottom: 0; background: var(--sf-panel); padding: 12px 16px; box-shadow: 0 -4px 14px #142c5008 }
+.simpfun-save > span { flex: 1 }
+.simpfun-save .simpfun-primary { min-width: 100px }
+.simpfun-grants .simpfun-message { margin-bottom: 16px }
+/* 弹窗 */
+.simpfun-modal { color: var(--sf-text); background: var(--sf-panel); margin: auto; width: min(560px,94vw); max-height: 88dvh; overflow: auto; overscroll-behavior: contain; padding: 0; border: 1px solid var(--sf-line); border-radius: 16px; box-shadow: 0 20px 80px #0b163636 }
+.simpfun-modal::backdrop { background: #0e193b66; backdrop-filter: blur(3px) }
+.simpfun-modal-head { background: var(--sf-panel); padding: 16px 22px; border-bottom: 1px solid var(--sf-line); position: sticky; top: 0; z-index: 1 }
+.simpfun-modal-head strong { font-size: 18px; flex: 1; max-height: 20dvh; overflow: auto }
+.simpfun-modal-body .simpfun-resources { gap: 10px 18px }
+.simpfun-modal-body { display: grid; padding: 20px 22px; gap: 16px }
+.simpfun-detail-row { display: grid; grid-template-columns: 92px minmax(0,1fr) auto; align-items: center; gap: 8px; padding: 10px 0; min-height: 44px }
+.simpfun-detail-row + .simpfun-detail-row { border-top: 1px solid var(--sf-line) }
+.simpfun-detail-row dt { font-size: 13px; color: var(--sf-muted) }
+.simpfun-detail-row dd { white-space: pre-wrap }
+.simpfun-detail-row button { font-size: 12px }
+.simpfun-usage { display: grid; grid-template-columns: 1fr 1fr; gap: 16px }
+.simpfun-usage > div { border-radius: 10px; background: var(--sf-soft); padding: 14px; display: grid; gap: 8px }
+.simpfun-meter { height: 6px; border-radius: 4px; background: var(--sf-line); overflow: hidden }
+.simpfun-meter div { height: 100%; border-radius: inherit; background: var(--sf-blue) }
+.simpfun-steps { padding: 0; display: grid; gap: 20px; list-style: none }
+.simpfun-steps li { display: flex; gap: 12px; align-items: center }
+.simpfun-steps span { border-radius: 50%; background: var(--sf-soft); color: var(--sf-blue); font-weight: 650; width: 32px; height: 32px; flex: none; display: grid; place-items: center }
+.simpfun-page:has(.simpfun-onboard) { position: relative; overflow: hidden }
+.simpfun-onboard { position: absolute; inset: 0; z-index: 5; display: flex; padding: 16px; overflow: auto; background: #0e193b66; backdrop-filter: blur(3px) }
+.simpfun-onboard .simpfun-modal-body { margin: auto; width: min(450px,100%); padding: clamp(18px,4cqi,26px); gap: 26px; box-shadow: 0 18px 50px #0b163622 }
+@container simpfun (max-width: 880px) {
+  .simpfun-feedback { flex: 1 1 auto; justify-content: flex-end }
+  .simpfun-banner { gap: 18px; padding-right: 21% }
+  .simpfun-art { width: 23% }
+  .simpfun-balances > div { padding-left: 16px }
+}
+@container simpfun (max-width: 680px) {
+  .simpfun-top { margin-bottom: 12px }
+  .simpfun-top h1 { font-size: 19px }
+  .simpfun-top .simpfun-muted { order: 3; flex-basis: 100%; justify-content: start }
+  .simpfun-banner { padding: 18px; gap: 16px }
+  .simpfun-art { width: 32%; top: 50px }
+  .simpfun-profile { flex-basis: 100%; padding-right: 22%; gap: 10px }
+  .simpfun-avatar { width: 40px; height: 40px }
+  .simpfun-name { font-size: 17px }
+  .simpfun-balances { flex-basis: 100%; border-top: 1px solid var(--sf-field); padding-top: 12px }
+  .simpfun-balances > div { padding-left: 0; border: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap }
+  .simpfun-balances dd { font-size: 19px; margin: 0 }
+  .simpfun-search { flex: 1 1 100% }
+  .simpfun-feedback { justify-content: space-between; gap: 6px }
+  .simpfun-tabs { justify-content: space-between; gap: 4px; margin: 6px 0 14px }
+  .simpfun-page .simpfun-tab { padding: 12px 2px; gap: 5px; font-size: 14px }
+  .simpfun-fields,.simpfun-group { grid-template-columns: 1fr }
+  .simpfun-field,.simpfun-grants { padding: 14px }
+  .simpfun-group { gap: 6px; padding-block: 12px }
+  .simpfun-group > .simpfun-muted { padding-top: 0 }
+  .simpfun-choices { grid-template-columns: repeat(auto-fill,minmax(min(150px,100%),1fr)) }
+  .simpfun-save { padding: 10px }
+}
+@container simpfun (max-width: 440px) {
+  .simpfun-top h1 { font-size: 17px }
+  .simpfun-top .simpfun-plain { padding-inline: 2px }
+  .simpfun-avatar { display: none }
+  .simpfun-profile { padding-right: 0; max-width: 78% }
+  .simpfun-toolbar .simpfun-tool { flex-grow: 1 }
+  .simpfun-feedback { flex-basis: 100% }
+  .simpfun-card { padding: 16px 14px 10px; gap: 16px }
+  .simpfun-card-top { gap: 8px }
+  .simpfun-detail-row { grid-template-columns: minmax(0,1fr) auto; gap: 4px }
+  .simpfun-detail-row dt { grid-column: 1 / -1 }
+  .simpfun-usage { grid-template-columns: 1fr }
+  .simpfun-modal-body,.simpfun-modal-head { padding: 14px }
+}
+@container simpfun (max-width: 350px) {
+  .simpfun-tab svg,.simpfun-art { display: none }
+  .simpfun-profile { max-width: none }
+  .simpfun-spec dd { font-size: 14px }
+}
+@media (prefers-reduced-motion: reduce) { .simpfun-spinner { animation: none } }
+`;
       document.head.appendChild(el);
     }
 
@@ -361,9 +472,11 @@ window.__ModuleLoader__.load({
             const { body } = await fetchJsonWithTimeout(STATUS_URL, {
               headers: { accept: 'application/json' }, signal: controller.signal,
             });
-            if (alive && currentRevision === revision.current && body && body.ok === true) setSnap(body);
+            if (body?.ok !== true) throw new Error('status');
+            if (alive && currentRevision === revision.current) setSnap(body);
           } catch {
-            // 网络抖动：保留上次值
+            // 已有状态时保留原值，首次请求失败时提示正在重试。
+            if (alive && currentRevision === revision.current) updateSnap(old => old || { state: 'unavailable' });
           }
           if (alive) timer = setTimeout(tick, 3000);
         };
@@ -380,8 +493,26 @@ window.__ModuleLoader__.load({
     /** 首访引导锁定的强制阅读时长（毫秒）；期间「我已理解」不可点击。 */
     const ONBOARD_LOCK_MS = 10000;
 
-    /** 首访三步引导弹窗：强制遮罩冻结插件界面全部交互；阅读满 10 秒后「我已理解」解锁，
-     *  点击写入标记并关闭（localStorage 不可用则每次显示）。 */
+    /** 详情使用原生对话框隔离焦点，关闭后焦点回到触发按钮。 */
+    function Modal({ label, onClose, children }) {
+      const ref = useRef(null);
+      useEffect(() => {
+        const dialog = ref.current;
+        dialog.showModal();
+        return () => dialog.close();
+      }, []);
+      return h('dialog', {
+        ref, className: 'simpfun-modal', 'aria-label': label,
+        onCancel: event => { event.preventDefault(); onClose(); },
+        onClick: event => { if (event.target === event.currentTarget) onClose(); },
+      },
+      h('div', { className: 'simpfun-row simpfun-modal-head' },
+        h('strong', null, label),
+        h('button', { type: 'button', className: 'simpfun-plain', onClick: onClose, 'aria-label': '关闭' }, icon('close', 20)),
+      ),
+      h('div', { className: 'simpfun-modal-body' }, children));
+    }
+
     function OnboardingCard({ t, onClose }) {
       const [remaining, setRemaining] = useState(() => Math.ceil(ONBOARD_LOCK_MS / 1000));
       useEffect(() => {
@@ -389,31 +520,32 @@ window.__ModuleLoader__.load({
         const timer = setTimeout(() => setRemaining(r => r - 1), 1000);
         return () => clearTimeout(timer);
       }, [remaining]);
-      return h('div', {
-        role: 'dialog',
-        'aria-modal': 'true',
-        'aria-label': t('onbTitle'),
-        className: 'simpfun-onboard-backdrop',
-      },
-      h('div', { style: { ...cardStyle, maxWidth: 640, width: '100%', margin: 0, padding: '20px 24px', gap: 10, background: 'var(--dsw-alias-bg-layer-2,Canvas)' } },
-        h('h4', { style: { ...sectionTitleStyle, fontSize: 15 } }, t('onbTitle')),
-        h('p', { style: { ...hintStyle, fontSize: 13, lineHeight: 1.7 } }, t('onbStep1')),
-        h('p', { style: { ...hintStyle, fontSize: 13, lineHeight: 1.7 } }, t('onbStep2')),
-        h('p', { style: { ...hintStyle, fontSize: 13, lineHeight: 1.7 } }, t('onbStep3')),
-        h('div', { style: rowStyle },
-          h('button', {
-            type: 'button',
-            style: primaryButton,
-            disabled: remaining > 0,
-            onClick: onClose,
-          }, remaining > 0 ? `${t('onbDone')}（${remaining} 秒后可点击）` : t('onbDone')),
-        ),
-      ),
+      return h('div', { className: 'simpfun-onboard', role: 'dialog', 'aria-label': t('onbTitle') },
+        h('div', { className: 'simpfun-box simpfun-modal-body' },
+          h('ol', { className: 'simpfun-steps' },
+            ...[1,2,3].map(step => h('li', { key: step }, h('span', { 'aria-hidden': true }, step), t('onbStep' + step)))),
+          h('button', { type: 'button', className: 'simpfun-primary', disabled: remaining > 0, onClick: onClose },
+            t('onbDone') + (remaining > 0 ? '（' + remaining + ' 秒）' : ''))),
       );
     }
 
+    function statusPill(label, state) {
+      return h('span', { className: 'simpfun-status', 'data-state': state }, label);
+    }
+
+    function accountFlag(value, yes, no) {
+      if (value === true || value === 1 || value === '1') return yes;
+      if (value === false || value === 0 || value === '0') return no;
+      return null;
+    }
+
+    function formatTime(value) {
+      const date = new Date(value);
+      return !value || Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('zh-CN', { hour12: false });
+    }
+
     /** 账号卡：欢迎区 + 账号概览 + 状态行 + 页内登录表单（零弹窗）/登出按钮。 */
-    function AccountCard({ t, op, setOp, overviewAccount, overviewStatus, onLoggedOut, onLoginStateChange }) {
+    function AccountCard({ t, op, setOp, overviewAccount, overviewStatus, onLoginStateChange }) {
       const [msg, setMsg] = useState(null);
       const [confirmLogout, setConfirmLogout] = useState(false);
       const [formMode, setFormMode] = useState(false);
@@ -445,11 +577,14 @@ window.__ModuleLoader__.load({
         const previous = previousStatus.current;
         previousStatus.current = status;
         const identity = value => value.state === 'absent' ? '' : JSON.stringify([value.uid ?? null, value.username ?? null]);
-        if ((previous && identity(previous) !== identity(status)) || (status.state === 'valid' && previous?.state !== 'valid')) {
-          // 登录态翻转（含未登录→已登录）：通知主页重拉总览投影，顶部 chips/身份行即时跟随。
-          if (onLoginStateChange) onLoginStateChange(status.state);
+        if (previous && (identity(previous) !== identity(status) || previous.state !== status.state)) {
+          onLoginStateChange(status.state);
           invalidateLogin();
-          setOp(null);
+          setOp(old => old?.card === 'account' ? null : old);
+          setConfirmLogout(false);
+          setMsg(null);
+          setFormMode(false);
+          setUsername('');
           setPasswd('');
           setPromptMsg(null);
           setNoticeLines([]);
@@ -538,13 +673,12 @@ window.__ModuleLoader__.load({
         invalid: t('stateInvalid'),
         blocked: t('stateBlocked'),
         unknown: t('stateUnknown'),
+        unavailable: t('stateUnavailable'),
       }[state] || t('stateLoading');
 
       // 身份信息优先取状态轮询，回退到总览投影，保证顶部只展示一次。
       const identityName = (snap && snap.username) || (overviewAccount && overviewAccount.username) || '';
       const identityUid = (snap && snap.uid) || (overviewAccount ? overviewAccount.id : '');
-      const who = identityName ? '：' + identityName + (identityUid ? '（UID ' + identityUid + '）' : '') : '';
-      const lastChecked = snap && snap.lastCheckedAt ? new Date(snap.lastCheckedAt).toLocaleString() : t('never');
 
       async function startLogin() {
         if (anyBusy) return;
@@ -719,8 +853,6 @@ window.__ModuleLoader__.load({
             // 乐观更新：登出成功即刻回到未登录视图（不等下一轮 3s 轮询）。
             setSnap({ ok: true, state: 'absent', username: null, uid: null, statusDetail: null, lastCheckedAt: null });
             setMsg(t('logoutDone'));
-            // 同步丢弃主页总览投影（积分/身份行/实例列表），避免登出后残留旧账号数据。
-            if (onLoggedOut) onLoggedOut();
           } else {
             setMsg((body && body.error) || t('reqFailed'));
           }
@@ -731,71 +863,67 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return h('div', { style: { ...cardStyle, position: 'relative' }, className: 'simpfun-hero' },
-        h('h1', null, t('welcome')),
-        overviewAccount
-          ? h('div', { className: 'simpfun-chips' },
-            ...[['point', '积分'], ['diamond', '钻石'], ['verified', '已验证'], ['is_pro', 'Pro 会员']].map(([key, label]) =>
-              h('span', { key, className: 'simpfun-chip' }, label + ' · ' + displayValue(t, overviewAccount[key]))),
-          )
-          : h('p', { className: 'simpfun-hero-id', role: 'status' }, overviewStatus),
-        h('h4', { style: sectionTitleStyle }, t('accountTitle')),
-        h('div', { style: { ...rowStyle, color: TOKEN.text, fontSize: 13 } },
-          h('strong', null, stateLabel), who ? h('span', null, who) : null,
-          h('span', { style: { ...hintStyle, marginLeft: 'auto' } }, t('lastChecked') + '：' + lastChecked),
+      const authenticated = state === 'valid';
+      const profile = authenticated || state === 'unknown' ? overviewAccount : null;
+      const verified = accountFlag(profile?.verified, '已验证', '未验证');
+      const membership = accountFlag(profile?.is_pro, 'Pro 会员', '普通会员');
+      const statusTone = authenticated ? 'running' : ['invalid', 'blocked'].includes(state) ? 'error' : 'idle';
+      const announcement = profile?.announcement;
+      return h('header', null,
+        h('div', { className: 'simpfun-row simpfun-top' },
+          h('h1', { className: 'simpfun-inline' }, h('span', { className: 'simpfun-logo' }, icon('layers', 23)), t('welcome')),
+          snap?.lastCheckedAt ? h('span', { className: 'simpfun-inline simpfun-end simpfun-muted' },
+            icon('shield'), t('lastChecked') + ' ' + formatTime(snap.lastCheckedAt)) : null,
+          !formMode && ['valid','unknown','blocked','invalid'].includes(state) ? h('button', {
+            type: 'button', className: confirmLogout ? 'simpfun-danger' : 'simpfun-plain', disabled: anyBusy, onClick: onLogout,
+          }, icon('logout'), confirmLogout ? t('logoutConfirm') : t('logout')) : null,
         ),
-        snap && snap.statusDetail ? h('p', { style: hintStyle }, String(snap.statusDetail)) : null,
-        formMode ? [
-          h('p', { key: 'prompt-line', style: msgStyle }, promptMsg || t('waitingFlow')),
-          h('form', {
-            key: 'login-form',
-            onSubmit: (event) => { event.preventDefault(); onLoginFormSubmit(); },
-            style: { display: 'flex', flexDirection: 'column', gap: 8 },
-          },
-            h('label', { style: { ...hintStyle, display: 'flex', flexDirection: 'column', gap: 4 } },
-              t('fUsername'),
-              h('input', {
-                style: inputStyle, type: 'text', value: username, autoComplete: 'username',
-                disabled: anyBusy,
-                onChange: (event) => setUsername(event.target.value),
-              }),
+        h('div', { className: 'simpfun-account' },
+          h('div', { className: 'simpfun-banner' },
+            h(ServerArt),
+            h('div', { className: 'simpfun-profile' },
+              h('span', { className: 'simpfun-avatar' }, icon('user', 26)),
+              h('div', null,
+                h('div', { className: 'simpfun-row' },
+                  h('strong', { className: 'simpfun-name' }, state !== 'absent' && identityName || t('accountTitle')),
+                  statusPill(stateLabel, statusTone)),
+                h('div', { className: 'simpfun-row simpfun-muted' },
+                  state !== 'absent' && identityUid ? h('span', null, 'UID ' + identityUid) : null,
+                  profile ? h('span', null, verified || '验证状态未知') : null,
+                  profile ? h('span', null, membership || '会员状态未知') : null,
+                  !authenticated && !profile && state !== 'loading' && !formMode ? t('loginHint') : null),
+              ),
             ),
-            h('label', { style: { ...hintStyle, display: 'flex', flexDirection: 'column', gap: 4 } },
-              t('fPasswd'),
-              h('input', {
-                style: inputStyle, type: 'password', value: passwd, autoComplete: 'current-password',
-                disabled: anyBusy,
-                onChange: (event) => setPasswd(event.target.value),
-              }),
-            ),
-            h('div', { style: rowStyle },
-              h('button', { type: 'submit', style: primaryButton, disabled: anyBusy }, t('submitLogin')),
-              h('button', { type: 'button', style: secondaryButton, disabled: anyBusy, onClick: onCancelLogin }, t('cancelLogin')),
-            ),
-          ),
-          noticeLines.length ? h('div', { key: 'notices' },
-            noticeLines.map((line, index) => h('p', { key: index, style: msgStyle }, line))) : null,
-        ] : [
-          h('div', { key: 'actions', style: rowStyle },
-            state !== 'valid' ? h('button', {
-              type: 'button', style: primaryButton, disabled: anyBusy || confirmLogout, onClick: startLogin,
-            }, t('login')) : null,
-            state === 'valid' || state === 'invalid' || state === 'blocked' || state === 'unknown'
-              ? h('button', {
-                type: 'button',
-                style: confirmLogout ? primaryButton : secondaryButton,
-                disabled: anyBusy,
-                onClick: onLogout,
-              }, confirmLogout ? t('logoutConfirm') : t('logout'))
+            profile ? h('dl', { className: 'simpfun-balances' },
+              ...[['point','coin','积分'],['diamond','gem','钻石']].map(([key, symbol, label]) =>
+                h('div', { key }, h('dt', { className: 'simpfun-inline simpfun-muted' }, icon(symbol, 17), label),
+                  h('dd', null, typeof profile[key] === 'number' ? profile[key].toLocaleString('zh-CN') : displayValue(t, profile[key])))))
               : null,
+            !formMode && !authenticated && state !== 'loading' ? h('button', {
+              type: 'button', className: 'simpfun-primary', disabled: anyBusy || confirmLogout, onClick: startLogin,
+            }, icon('login'), t('login')) : null,
+            formMode ? h('form', { className: 'simpfun-login', method: 'post',
+              onSubmit: (event) => { event.preventDefault(); onLoginFormSubmit(); } },
+              h('p', { className: 'simpfun-muted', role: 'status' }, promptMsg || t('waitingFlow')),
+              h('label', null, t('fUsername'), h('input', { type: 'text', value: username, autoComplete: 'username',
+                disabled: anyBusy, required: true, autoFocus: true, onChange: event => setUsername(event.target.value) })),
+              h('label', null, t('fPasswd'), h('input', { type: 'password', value: passwd, autoComplete: 'current-password',
+                disabled: anyBusy, required: true, onChange: event => setPasswd(event.target.value) })),
+              h('div', { className: 'simpfun-row' },
+                h('button', { type: 'submit', className: 'simpfun-primary', disabled: anyBusy }, t('submitLogin')),
+                h('button', { type: 'button', disabled: anyBusy, onClick: onCancelLogin }, t('cancelLogin'))),
+            ) : null,
           ),
-          h('p', { key: 'hint', style: hintStyle }, t('loginHint')),
-        ],
-        msg ? h('p', { style: msgStyle }, msg) : null,
-        selfBusy ? h('div', { key: 'overlay', className: 'simpfun-overlay' },
-          h('div', { className: 'simpfun-spinner' }),
-          h('span', { style: { ...msgStyle, color: TOKEN.text, fontWeight: 600 } }, op.label),
-        ) : null,
+          authenticated && overviewStatus ? h('p', { className: 'simpfun-message', role: 'status' }, overviewStatus) : null,
+          announcement && (announcement.title || announcement.text) ? h('div', { className: 'simpfun-message' },
+            h('strong', null, announcement.title), h('p', { style: { whiteSpace: 'pre-wrap' } }, announcement.text)) : null,
+          snap?.statusDetail ? h('p', { className: 'simpfun-muted' }, String(snap.statusDetail)) : null,
+          formMode && noticeLines.length ? h('div', { className: 'simpfun-message', role: 'status' },
+            ...noticeLines.map((line, index) => h('p', { key: index }, line))) : null,
+          msg ? h('p', { className: 'simpfun-message', role: 'status' }, msg) : null,
+          selfBusy ? h('div', { className: 'simpfun-overlay simpfun-inline', role: 'status' },
+            h('div', { className: 'simpfun-spinner' }), op.label) : null,
+        ),
       );
     }
 
@@ -821,24 +949,24 @@ window.__ModuleLoader__.load({
       'sftp:write': '写远程文件',
       'sftp:edit': '编辑远程文件',
       'sftp:mkdir': '创建远程目录',
-      'sftp:delete': '删除单个远程文件或空目录',
+      'sftp:delete': '删除远程文件或空目录',
       'sftp:rename': '重命名远程文件',
     };
 
     /** 配置字段定义（顺序即表单顺序）。 */
     const FIELD_DEFS = [
       { key: 'docsOnlineBase', label: 'fDocsOnlineBase', help: 'hDocsOnlineBase', kind: 'text', panel: 'settings' },
-      { key: 'requestTimeoutMs', label: 'fRequestTimeoutMs', help: 'hRequestTimeoutMs', kind: 'number', panel: 'settings' },
-      { key: 'checkIntervalMs', label: 'fCheckIntervalMs', help: 'hCheckIntervalMs', kind: 'number', panel: 'settings' },
+      { key: 'requestTimeoutMs', unit: '毫秒', label: 'fRequestTimeoutMs', help: 'hRequestTimeoutMs', kind: 'number', panel: 'settings' },
+      { key: 'checkIntervalMs', unit: '毫秒', label: 'fCheckIntervalMs', help: 'hCheckIntervalMs', kind: 'number', panel: 'settings' },
       { key: 'autoApprovedOperations', label: 'fAutoApprovedOperations', help: 'hAutoApprovedOperations', kind: 'multi', panel: 'settings' },
-      { key: 'sftpMaxConcurrentTransfers', label: 'fSftpMaxConcurrentTransfers', help: 'hSftpMaxConcurrentTransfers', kind: 'number', default: 4, min: 1, panel: 'transfer' },
-      { key: 'sftpBatchMaxFiles', label: 'fSftpBatchMaxFiles', help: 'hSftpBatchMaxFiles', kind: 'number', min: 1, default: 50, panel: 'transfer' },
-      { key: 'sftpBatchMaxMB', label: 'fSftpBatchMaxMB', help: 'hSftpBatchMaxMB', kind: 'number', min: 1, default: 256, panel: 'transfer' },
-      { key: 'sftpReadMaxKB', label: 'fSftpReadMaxKB', help: 'hSftpReadMaxKB', kind: 'number', default: 128, min: 1, max: 1024, panel: 'transfer' },
-      { key: 'sftpUploadWriteConcurrency', label: 'fSftpUploadWriteConcurrency', help: 'hSftpUploadWriteConcurrency', kind: 'number', default: 64, min: 1, max: 256, panel: 'transfer' },
+      { key: 'sftpMaxConcurrentTransfers', unit: '个连接', label: 'fSftpMaxConcurrentTransfers', help: 'hSftpMaxConcurrentTransfers', kind: 'number', default: 4, min: 1, panel: 'transfer' },
+      { key: 'sftpBatchMaxFiles', unit: '个文件', label: 'fSftpBatchMaxFiles', help: 'hSftpBatchMaxFiles', kind: 'number', min: 1, default: 50, panel: 'transfer' },
+      { key: 'sftpBatchMaxMB', unit: 'MB', label: 'fSftpBatchMaxMB', help: 'hSftpBatchMaxMB', kind: 'number', min: 1, default: 256, panel: 'transfer' },
+      { key: 'sftpReadMaxKB', unit: 'KB', label: 'fSftpReadMaxKB', help: 'hSftpReadMaxKB', kind: 'number', default: 128, min: 1, max: 1024, panel: 'transfer' },
+      { key: 'sftpUploadWriteConcurrency', unit: '个请求', label: 'fSftpUploadWriteConcurrency', help: 'hSftpUploadWriteConcurrency', kind: 'number', default: 64, min: 1, max: 256, panel: 'transfer' },
       { key: 'sftpUploadChunkSizeBytes', label: 'fSftpUploadChunkSizeBytes', help: 'hSftpUploadChunkSizeBytes', kind: 'number', default: 32768, min: 1024, max: 1048576, valueUnit: 'KiB', panel: 'transfer' },
-      { key: 'sftpDownloadReadConcurrency', label: 'fSftpDownloadReadConcurrency', help: 'hSftpDownloadReadConcurrency', kind: 'number', default: 8, min: 1, max: 32, panel: 'transfer' },
-      { key: 'sftpWalkCap', label: 'fSftpWalkCap', help: 'hSftpWalkCap', kind: 'number', default: 100000, min: 1, max: 1000000, panel: 'transfer' },
+      { key: 'sftpDownloadReadConcurrency', unit: '个请求', label: 'fSftpDownloadReadConcurrency', help: 'hSftpDownloadReadConcurrency', kind: 'number', default: 8, min: 1, max: 32, panel: 'transfer' },
+      { key: 'sftpWalkCap', unit: '项', label: 'fSftpWalkCap', help: 'hSftpWalkCap', kind: 'number', default: 100000, min: 1, max: 1000000, panel: 'transfer' },
       { key: 'localFileRoots', label: 'fLocalFileRoots', help: 'hLocalFileRoots', kind: 'list', panel: 'transfer' },
     ];
     const SETTING_FIELD_DEFS = FIELD_DEFS.filter((def) => def.panel === 'settings');
@@ -888,9 +1016,9 @@ window.__ModuleLoader__.load({
     }
 
     /** 比较草稿与解析值，生成 mutate 操作列表。 */
-    function diffDraft(draft, value, t) {
+    function diffDraft(draft, value, t, fields) {
       const ops = [];
-      for (const def of FIELD_DEFS) {
+      for (const def of fields) {
         const old = value ? value[def.key] : undefined;
         if (def.kind === 'number') {
           const raw = String(draft[def.key] || '').trim();
@@ -905,7 +1033,7 @@ window.__ModuleLoader__.load({
           }
           if (num !== (old ?? def.default)) ops.push({ op: 'set', path: [def.key], value: num });
         } else if (def.kind === 'list') {
-          const list = String(draft[def.key] || '').split(',').map((s) => s.trim()).filter(Boolean);
+          const list = String(draft[def.key] || '').split(/[,\r\n]/).map((s) => s.trim()).filter(Boolean);
           const same = Array.isArray(old) && list.length === old.length && list.every((x, i) => x === old[i]);
           if (!same) ops.push({ op: 'set', path: [def.key], value: list });
         } else if (def.kind === 'multi') {
@@ -930,7 +1058,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 配置卡：Config volatile 草稿表单 + revision-aware 原子保存；fields 决定所属标签页。 */
-    function ConfigCard({ t, configForms, op, setOp, fields }) {
+    function ConfigCard({ t, configForms, op, setOp, fields, visible }) {
       const [formState, setFormState] = useState(() => {
         if (!configForms || typeof configForms.get !== 'function') {
           return { status: 'service-unavailable', form: null, snap: null };
@@ -960,7 +1088,7 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState(null);
       const [draftBase, setDraftBase] = useState(null);
       const [msg, setMsg] = useState(null);
-      const selfBusy = !!op && op.card === 'config';
+      const selfBusy = !!op && op.card === 'config' && op.fields === fields;
       const anyBusy = !!op;
 
       useEffect(() => {
@@ -1001,55 +1129,41 @@ window.__ModuleLoader__.load({
         setDraftBase(value);
       }, [value]);
 
-      // 终端授权组：挂载即取一次实例列表（TTL 缓存去重；无 fetch 环境降级为手动添加）。
+      // 终端授权组：仅打开设置时加载实例列表（TTL 缓存去重；无 fetch 环境降级为手动添加）。
+      const cache = useRef({});
       const [instances, setInstances] = useState({ status: 'idle', instances: [], reason: '', msg: '' });
       useEffect(() => {
+        if (!visible || fields !== SETTING_FIELD_DEFS) return;
         if (typeof fetch !== 'function') {
           setInstances({ status: 'unavailable', instances: [], reason: 'unsupported', msg: '' });
           return undefined;
         }
         let active = true;
-        void loadInstances(false).then((data) => {
+        void loadInstances(cache.current, false).then((data) => {
           if (active) setInstances(data);
         });
         return () => {
           active = false;
         };
-      }, []);
+      }, [visible, fields]);
 
       async function onRefreshInstances() {
         setInstances({ status: 'loading', instances: [], reason: '', msg: '' });
-        setInstances(await loadInstances(true));
+        setInstances(await loadInstances(cache.current, true));
       }
 
-      if (formState.status === 'service-unavailable') {
-        return h('div', { style: cardStyle },
-          h('h4', { style: sectionTitleStyle }, t('configTitle')),
-          h('p', { style: hintStyle }, t('cfgUnavailable')),
-        );
-      }
-      if (formState.status === 'form-unavailable') {
-        return h('div', { style: cardStyle },
-          h('h4', { style: sectionTitleStyle }, t('configTitle')),
-          h('p', { style: hintStyle }, t('cfgFormUnavailable')),
-        );
-      }
-      if (formState.status === 'snapshot-unavailable') {
-        return h('div', { style: cardStyle },
-          h('h4', { style: sectionTitleStyle }, t('configTitle')),
-          h('p', { style: hintStyle }, t('cfgSnapshotUnavailable')),
-        );
-      }
-      if (formState.status === 'loading' || !value) {
-        return h('div', { style: cardStyle },
-          h('h4', { style: sectionTitleStyle }, t('configTitle')),
-          h('p', { style: hintStyle }, t('cfgLoading')),
-        );
+      if (!value || !draft) {
+        const message = {
+          'service-unavailable': 'cfgUnavailable', 'form-unavailable': 'cfgFormUnavailable',
+          'snapshot-unavailable': 'cfgSnapshotUnavailable',
+        }[formState.status] || 'cfgLoading';
+        return h('p', { className: 'simpfun-message', role: 'status' }, t(message));
       }
 
       const writable = !!snap.writable;
 
       function updateDraft(patch) {
+        setMsg(null);
         setDraft({ ...draft, ...patch });
       }
 
@@ -1068,7 +1182,7 @@ window.__ModuleLoader__.load({
       async function onReset(keys) {
         if (anyBusy || !writable || !draft) return;
         setMsg(null);
-        setOp({ card: 'config', label: t('opReset') });
+        setOp({ card: 'config', fields, label: t('opReset') });
         try {
           const ops = keys.map((key) => ({ op: 'unset', path: [key] }));
           const accepted = await form.mutate(ops, snap.revision);
@@ -1082,10 +1196,9 @@ window.__ModuleLoader__.load({
       }
 
       async function onSave() {
-        if (anyBusy) return;
+        if (anyBusy || !writable || !draft) return;
         setMsg(null);
-        if (!draft) return;
-        const { ops, error } = diffDraft(draft, value, t);
+        const { ops, error } = diffDraft(draft, value, t, fields);
         if (error) {
           setMsg(error);
           return;
@@ -1094,7 +1207,7 @@ window.__ModuleLoader__.load({
           setMsg(t('noChanges'));
           return;
         }
-        setOp({ card: 'config', label: t('opSave') });
+        setOp({ card: 'config', fields, label: t('opSave') });
         try {
           const accepted = await form.mutate(ops, snap.revision);
           if (accepted) {
@@ -1108,188 +1221,99 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function renderField(def, label) {
-        if (def.kind === 'bool') {
-          return h('div', { key: def.key, style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-            h('div', { style: rowStyle },
-              h('input', {
-                type: 'checkbox',
-                checked: !!(draft && draft[def.key]),
-                disabled: !writable || anyBusy,
-                onChange: (e) => updateDraft({ [def.key]: e.target.checked }),
-              }),
-              label,
-            ),
-            h('p', { style: hintStyle }, t(def.help)),
-          );
+      function renderGrants(def) {
+        const addKey = def.key + ':add';
+        const list = draft[def.key];
+        const addValue = draft[addKey];
+        function addGrant(event) {
+          event.preventDefault();
+          const id = addValue.trim();
+          if (!id || !writable || anyBusy) return;
+          updateDraft({ [def.key]: list.includes(id) ? list : [...list, id], [addKey]: '' });
         }
-        if (def.kind === 'select') {
-          return h('div', { key: def.key, style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-            label,
-            h('select', {
-              className: 'simpfun-select',
-              style: selectStyle,
-              value: (draft && draft[def.key]) || 'auto',
-              disabled: !writable || anyBusy,
-              onChange: (e) => updateDraft({ [def.key]: e.target.value }),
-            }, def.options.map((opt) => h('option', { key: opt, value: opt }, opt))),
-            h('p', { style: hintStyle }, t(def.help)),
-          );
+        function checkbox(id, note = GRANT_ZH[id]) {
+          return h('label', { key: id, className: 'simpfun-choice' },
+            h('input', { type: 'checkbox', checked: list.includes(id), disabled: !writable || anyBusy,
+              onChange: () => updateDraft({ [def.key]: list.includes(id) ? list.filter(item => item !== id) : [...list,id] }) }),
+            h('span', null, note || id, note ? h('small', null, id) : null));
         }
-        if (def.kind === 'multi') {
-          const addKey = `${def.key}:add`;
-          const list = Array.isArray(draft && draft[def.key]) ? draft[def.key] : [];
-          const addValue = draft ? String(draft[addKey] ?? '') : '';
-          const toggleGrant = (id) => {
-            updateDraft({
-              [def.key]: list.includes(id) ? list.filter((entry) => entry !== id) : [...list, id],
-            });
-          };
-          const addGrant = () => {
-            const raw = addValue.trim();
-            if (!raw) return;
-            updateDraft(list.includes(raw)
-              ? { [addKey]: '' }
-              : { [def.key]: [...list, raw], [addKey]: '' });
-          };
-          const grantCheckbox = (id, note) => h('label', {
-            key: id,
-            style: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, color: TOKEN.text },
-          },
-          h('input', {
-            type: 'checkbox',
-            checked: list.includes(id),
-            disabled: !writable || anyBusy,
-            onChange: () => toggleGrant(id),
-          }),
-          h('span', null, id),
-          (note ?? GRANT_ZH[id]) ? h('span', { style: { color: TOKEN.text3 } }, note ?? GRANT_ZH[id]) : null,
-          );
-          const terminalEntries = list.filter((id) => id.startsWith(TERMINAL_GRANT_PREFIX));
-          const extraEntries = list.filter((id) => !GRANT_CATALOG.some((group) => group.ids.includes(id))
-            && !id.startsWith(TERMINAL_GRANT_PREFIX));
-          const fetchedInstances = instances.status === 'ready' ? instances.instances : [];
-          const fetchedGrantIds = new Set(fetchedInstances.map((ins) => `terminal:exec:${ins.id}`));
-          const draftOnlyTerminal = terminalEntries.filter((id) => !fetchedGrantIds.has(id));
-          const terminalHint = instances.status === 'ready'
-            ? (fetchedInstances.length ? null : t('gInstEmpty'))
-            : instances.status === 'loading' ? t('gInstLoading')
-              : instances.status === 'unavailable'
-                ? (instances.reason === 'auth' ? t('gInstAuth')
-                  : instances.reason === 'network' ? t('gInstNetwork')
-                    : instances.reason === 'unsupported' ? t('gInstUnsupported')
-                      : t('gInstApi') + (instances.msg ? `（${instances.msg}）` : ''))
-                : null;
-          const addDisabled = !writable || anyBusy || addValue.trim() === '';
-          return h('div', { key: def.key, style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-            label,
-            ...GRANT_CATALOG.map((group) => h('div', { key: group.key, style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-              h('p', { style: { ...hintStyle, fontWeight: 600 } }, t(group.key)),
-              h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
-                group.ids.map((id) => grantCheckbox(id)),
-              ),
-            )),
-            h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-              h('div', { style: rowStyle },
-                h('p', { style: { ...hintStyle, fontWeight: 600 } }, t('gTerminalOps')),
-                h('button', {
-                  type: 'button',
-                  className: 'simpfun-refresh',
-                  style: { ...refreshButtonStyle, padding: '2px 10px', fontSize: 12 },
-                  disabled: !writable || anyBusy || instances.status === 'loading' || typeof fetch !== 'function',
-                  onClick: () => void onRefreshInstances(),
-                }, t('gInstRefresh')),
-              ),
-              h('p', { style: hintStyle }, instances.status === 'unavailable' && instances.reason === 'auth'
-                ? t('gPruneHintAuth')
-                : t('gPruneHint')),
-              instances.status === 'ready' && instances.pruned > 0
-                ? h('p', { style: msgStyle }, t('gPruneDone').replace('{n}', String(instances.pruned)))
-                : null,
-              instances.status === 'ready' && fetchedInstances.length
-                ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
-                  fetchedInstances.map((ins) => grantCheckbox(`terminal:exec:${ins.id}`, ins.name || null)))
-                : null,
-              draftOnlyTerminal.length
-                ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
-                  draftOnlyTerminal.map((id) => grantCheckbox(id, instances.status === 'ready' ? t('gInstStale') : null)))
-                : null,
-              !terminalEntries.length && !fetchedInstances.length && terminalHint
-                ? h('p', { style: hintStyle }, terminalHint)
-                : null,
-              terminalEntries.length && terminalHint
-                ? h('p', { style: hintStyle }, terminalHint)
-                : null,
-              terminalEntries.length && !terminalHint && !fetchedInstances.length
-                ? h('p', { style: hintStyle }, t('gTerminalEmpty'))
-                : null,
-            ),
-            extraEntries.length ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-              h('p', { style: { ...hintStyle, fontWeight: 600 } }, t('gExtraOps')),
-              h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px' } },
-                extraEntries.map((id) => grantCheckbox(id)),
-              ),
-            ) : null,
-            h('div', { style: rowStyle },
-              h('input', {
-                style: { ...inputStyle, flex: 1, minWidth: 0 },
-                type: 'text',
-                placeholder: t('gGrantPlaceholder'),
-                value: addValue,
-                disabled: !writable || anyBusy,
-                onChange: (e) => updateDraft({ [addKey]: e.target.value }),
-              }),
-              h('button', {
-                type: 'button',
-                style: { ...primaryButton, padding: '4px 12px' },
-                disabled: addDisabled,
-                onClick: addGrant,
-              }, t('gGrantAdd')),
-            ),
-            h('p', { style: hintStyle }, t(def.help)),
-          );
+        const fetched = instances.status === 'ready' ? instances.instances : [];
+        const terminalIds = new Set(fetched.map(ins => TERMINAL_GRANT_PREFIX + ins.id));
+        const missing = list.filter(id => id.startsWith(TERMINAL_GRANT_PREFIX) && !terminalIds.has(id));
+        const extra = list.filter(id => !id.startsWith(TERMINAL_GRANT_PREFIX) && !GRANT_CATALOG.some(group => group.ids.includes(id)));
+        const hint = instances.status === 'ready' ? (fetched.length ? '' : t('gInstEmpty'))
+          : instances.status !== 'unavailable' ? t('gInstLoading')
+            : instances.reason === 'auth' ? t('gInstAuth')
+              : instances.reason === 'network' ? t('gInstNetwork')
+                : instances.reason === 'unsupported' ? t('gInstUnsupported')
+                  : t('gInstApi') + (instances.msg ? '（' + instances.msg + '）' : '');
+        function group(key, choices, tools) {
+          return h('div', { className: 'simpfun-group', key, role: 'group', 'aria-label': t(key) },
+            h('span', { className: 'simpfun-muted' }, t(key)),
+            h('div', null, choices.length ? h('div', { className: 'simpfun-choices' }, ...choices) : null, tools));
         }
-        return h('div', { key: def.key, style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-          label,
-          h('input', {
-            style: { ...inputStyle, width: '100%' },
-            type: def.kind === 'number' ? 'text' : 'text',
-            value: (draft && draft[def.key]) ?? '',
-            disabled: !writable || anyBusy,
-            onChange: (e) => updateDraft({ [def.key]: e.target.value }),
-          }),
-          h('p', { style: hintStyle }, t(def.help)),
+        return h('div', { key: def.key, className: 'simpfun-box simpfun-grants', role: 'group', 'aria-label': t(def.label) },
+          h('p', { className: 'simpfun-message' }, t(def.help)),
+          ...GRANT_CATALOG.map(({ key, ids }) => group(key, ids.map(id => checkbox(id)))),
+          group('gTerminalOps', [
+            ...fetched.map(ins => checkbox(TERMINAL_GRANT_PREFIX + ins.id, ins.name)),
+            ...missing.map(id => checkbox(id, instances.status === 'ready' ? t('gInstStale') : null)),
+          ], h('div', { className: 'simpfun-row simpfun-muted' },
+            h('button', { type: 'button', className: 'simpfun-link',
+              disabled: !writable || anyBusy || instances.status === 'loading' || typeof fetch !== 'function',
+              onClick: onRefreshInstances }, icon('refresh', 14), t('gInstRefresh')),
+            hint, t(instances.reason === 'auth' ? 'gPruneHintAuth' : 'gPruneHint'),
+            instances.pruned > 0 ? h('span', { role: 'status' }, t('gPruneDone').replace('{n}', String(instances.pruned))) : null)),
+          group('gExtraOps', extra.map(id => checkbox(id)), h('form', { className: 'simpfun-row simpfun-custom', onSubmit: addGrant },
+            h('input', { type: 'text', 'aria-label': '自定义操作 ID', placeholder: t('gGrantPlaceholder'), value: addValue,
+              disabled: !writable || anyBusy, onChange: e => updateDraft({ [addKey]: e.target.value }) }),
+            h('button', { type: 'submit', disabled: !writable || anyBusy || !addValue.trim() }, t('gGrantAdd')))),
         );
       }
 
-      return h('div', { style: { ...cardStyle, position: 'relative' } },
-        h('h4', { style: sectionTitleStyle }, t('configTitle')),
-        !writable ? h('p', { style: hintStyle }, t('cfgReadonly')) : null,
-        h('p', { style: hintStyle }, '配置在下次操作生效。连接上限建议 1–4，单文件并行写请求会叠加资源开销。删除独占同一实例，其他批次共享槽位，取消会释放资源。'),
-        ...fields.map((def) => {
-          const label = def.default !== undefined ? h('div', { style: { ...rowStyle, fontSize: 12 } },
-            h('label', { style: { color: TOKEN.text2 } }, t(def.label),
-              h('span', null, def.valueUnit === 'KiB'
-                ? '默认 ' + showKiB(def.default) + ' · 当前 ' + showKiB(value[def.key] ?? def.default)
-                : '默认 ' + def.default + ' · 当前 ' + (value[def.key] ?? def.default))),
-            h('button', {
-              type: 'button',
-              style: { ...secondaryButton, padding: '2px 8px', fontSize: 12 },
-              'data-reset-key': def.key,
-              disabled: !writable || anyBusy,
-              onClick: () => void onReset([def.key]),
-            }, t('resetField')),
-          ) : h('label', { style: { ...rowStyle, fontSize: 12, color: TOKEN.text2 } }, t(def.label));
-          return renderField(def, label);
-        }),
-        h('div', { style: rowStyle },
-          h('button', { type: 'button', style: primaryButton, disabled: !writable || anyBusy, onClick: onSave }, t('save')),
-        ),
-        msg ? h('p', { style: msgStyle }, msg) : null,
-        selfBusy ? h('div', { key: 'overlay', className: 'simpfun-overlay' },
-          h('div', { className: 'simpfun-spinner' }),
-          h('span', { style: { ...msgStyle, color: TOKEN.text, fontWeight: 600 } }, op.label),
-        ) : null,
+      function renderField(def) {
+        if (def.kind === 'multi') return renderGrants(def);
+        const id = 'simpfun-' + def.key;
+        const number = def.kind === 'number';
+        const input = draft[def.key];
+        const invalid = number && (input.trim() === '' || !Number.isInteger(Number(input))
+          || Number(input) < def.min || Number(input) > def.max);
+        const unit = def.valueUnit === 'KiB' ? (invalid ? '字节' : '字节 · ' + showKiB(input)) : def.unit;
+        const pretty = n => def.valueUnit === 'KiB' ? showKiB(n) : n;
+        return h('div', { key: def.key, className: 'simpfun-box simpfun-field' + (number ? '' : ' simpfun-wide') },
+          h('div', { className: 'simpfun-row' },
+            h('label', { htmlFor: id }, t(def.label)),
+            def.default !== undefined ? h('span', { className: 'simpfun-muted' },
+              '默认 ' + pretty(def.default),
+              input !== String(value[def.key] ?? def.default) ? ' · 当前 ' + pretty(value[def.key] ?? def.default) : '') : null,
+            def.default !== undefined ? h('button', {
+              type: 'button', className: 'simpfun-link simpfun-end', 'data-reset-key': def.key, title: '立即恢复此项的默认值',
+              'aria-label': t(def.label) + '，' + t('resetField'),
+              disabled: !writable || anyBusy, onClick: () => void onReset([def.key]),
+            }, icon('reset', 14), t('resetField')) : null),
+          h('div', { className: unit ? 'simpfun-input' : undefined },
+            h(number ? 'input' : 'textarea', {
+              id, value: input, disabled: !writable || anyBusy, rows: number ? undefined : 2, spellCheck: false,
+              inputMode: number && def.min > 0 ? 'numeric' : undefined,
+              'aria-describedby': id + '-help', 'aria-invalid': invalid,
+              onChange: e => updateDraft({ [def.key]: e.target.value }),
+            }),
+            unit ? h('span', { className: 'simpfun-muted' }, unit) : null),
+          h('p', { className: 'simpfun-muted' + (invalid ? ' simpfun-error' : ''), id: id + '-help' }, t(def.help)),
+        );
+      }
+
+      const baseline = draftFromValue(value);
+      const changed = fields.some(def => String(draft[def.key]) !== String(baseline[def.key]));
+      const message = changed && msg === t('saved') ? '此项已重置，其他更改尚未保存。' : msg;
+      return h('div', { className: 'simpfun-panel' },
+        h('div', { className: 'simpfun-fields' }, ...fields.map(renderField)),
+        h('div', { className: 'simpfun-row simpfun-box simpfun-save', role: 'status' },
+          selfBusy ? h('div', { className: 'simpfun-spinner' }) : null,
+          h('span', { className: 'simpfun-muted' + (msg && msg !== t('saved') && msg !== t('noChanges') ? ' simpfun-error' : '') },
+            !writable ? t('cfgReadonly') : selfBusy ? op.label : message || (changed ? '有尚未保存的更改' : '保存后，下次操作生效。')),
+          h('button', { type: 'button', className: 'simpfun-primary', disabled: !writable || anyBusy || !changed, onClick: onSave },
+            icon('check'), t('save'))),
       );
     }
 
@@ -1307,13 +1331,13 @@ window.__ModuleLoader__.load({
       return raw ? STARTUP_STATUS_LABELS[raw] || raw : t('unknown');
     }
     function displayValue(t, v) {
-      return v == null ? t('unknown') : typeof v === 'boolean' ? (v ? '是' : '否') : String(v);
+      return v == null || v === '' ? t('unknown') : typeof v === 'boolean' ? (v ? '是' : '否') : String(v);
     }
-    /** 总览与实例状态文案：取消或超时按加载中处理（与账号 loading 模式一致），真实失败显示原因。 */
+    /** 总览与实例状态文案：取消、超时与真实失败均给出提示。 */
     function overviewMessage(t, result) {
       return !result ? t('stateLoading')
-        : result.ok ? t('updated') + ' ' + new Date(result.fetchedAt).toLocaleString()
-          : result.reason === 'cancelled' ? t('stateLoading')
+        : result.ok ? t('updated') + ' ' + formatTime(result.fetchedAt)
+          : result.reason === 'cancelled' ? '加载中断，请刷新重试。'
             : result.reason === 'auth' ? t('gInstAuth')
               : result.reason === 'cooldown' ? t('cooldown')
                 : result.msg || t('reqFailed');
@@ -1345,7 +1369,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 复制纯文本：优先 clipboard API，失败回退临时 textarea；不写日志。 */
-    async function copyPlainText(value) {
+    async function copyPlainText(value, trigger) {
       if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         try {
           await navigator.clipboard.writeText(value);
@@ -1363,13 +1387,15 @@ window.__ModuleLoader__.load({
         area.setAttribute('readonly', '');
         area.style.position = 'fixed';
         area.style.opacity = '0';
-        document.body.appendChild(area);
+        // 原生弹窗外的元素不可聚焦，降级复制也要在当前弹窗内选择文本。
+        (trigger?.closest('dialog') || document.body).appendChild(area);
         area.select();
         return document.execCommand('copy') === true;
       } catch {
         return false;
       } finally {
         if (area && area.parentNode) area.parentNode.removeChild(area);
+        trigger?.focus({ preventScroll: true });
       }
     }
 
@@ -1381,12 +1407,12 @@ window.__ModuleLoader__.load({
       const [copyNote, setCopyNote] = useState(null);
       const copyTimer = useRef(null);
       const aliveRef = useRef(true);
-      useEffect(() => () => {
-        aliveRef.current = false;
-        clearTimeout(copyTimer.current);
+      useEffect(() => {
+        aliveRef.current = true;
+        return () => { aliveRef.current = false; clearTimeout(copyTimer.current); };
       }, []);
-      async function onCopyRow(key, value) {
-        const ok = await copyPlainText(value);
+      async function onCopyRow(key, value, trigger) {
+        const ok = await copyPlainText(value, trigger);
         if (!aliveRef.current) return;
         setCopyNote({ key, ok });
         clearTimeout(copyTimer.current);
@@ -1428,182 +1454,135 @@ window.__ModuleLoader__.load({
           controller.abort();
         };
       }, [insId]);
-      useEffect(() => {
-        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined;
-        const onKey = event => {
-          if (event && event.key === 'Escape') onClose();
-        };
-        document.addEventListener('keydown', onKey);
-        return () => document.removeEventListener('keydown', onKey);
-      }, [onClose]);
+      let body;
+      if (view.phase !== 'ready') {
+        body = h('p', { role: 'status', className: 'simpfun-message' }, view.phase === 'loading'
+          ? t('detailLoading') : t('detailFailed') + '，' + detailFailureText(t, view.failure));
+      } else {
+        const detail = view.detail;
+        const spec = detail.spec || {};
+        const ports = Array.isArray(detail.ports) ? detail.ports : [];
+        const rows = [
+          [t('detailAccess'), detail.access?.ip, true],
+          [t('detailAccessPort'), detail.access?.port, true],
+          [t('detailPorts'), ports.map(port => displayValue(t, port && typeof port === 'object' ? port.port : port)
+            + (port?.isDefault === true ? t('detailPortDefault') : '')).join(' / ')],
+          [t('detailImage'), gameText(detail.game)],
+          [t('detailId'), detail.id || insId, true],
+          [t('detailUuid'), detail.uuid, true],
+        ];
+        function meter(label, bytes, total, caption) {
+          const formatted = formatBytes(t, bytes);
+          const fraction = formatted === t('unknown') || !(Number(total) > 0) ? null : Number(bytes) / 1073741824 / Number(total);
+          return h('div', null, h('span', { className: 'simpfun-muted' }, label),
+            h('strong', null, formatted),
+            fraction != null ? h('div', { className: 'simpfun-meter', 'aria-hidden': true },
+              h('div', { style: { width: Math.min(fraction * 100, 100) + '%' } })) : null,
+            h('span', { className: 'simpfun-muted' }, caption + ' ' + unitValue(t, total, ' GB')));
+        }
+        body = h(React.Fragment, null,
+          h('div', { className: 'simpfun-row' },
+            startupPill(t, detail),
+            h('span', { className: 'simpfun-muted' }, t('detailKind') + ' · ' + displayValue(t, spec.grade)),
+            h('strong', { className: 'simpfun-end' }, unitValue(t, spec.point, ' 积分/天'))),
+          h('div', { className: 'simpfun-usage' },
+            meter(t('detailDisk'), detail.diskBytes, spec.diskGb ?? detail.diskTotal, '免费上限'),
+            meter(t('detailTraffic'), detail.traffic?.remainBytes, detail.traffic?.planGb ?? spec.trafficGb, '每日免费')),
+          h('div', { className: 'simpfun-row simpfun-muted simpfun-resources' },
+            h('span', { className: 'simpfun-inline' }, icon('cpu'), 'CPU ' + unitValue(t, spec.cpu, ' 核')),
+            h('span', { className: 'simpfun-inline' }, icon('ram'), '内存 ' + unitValue(t, spec.ram, ' GB')),
+            h('span', { className: 'simpfun-inline' }, icon('disk'), '硬盘 ' + unitValue(t, spec.diskGb, ' GB')),
+            h('span', { className: 'simpfun-inline' }, icon('transfer'), '流量 ' + unitValue(t, spec.trafficGb, ' GB'))),
+          h('dl', null, ...rows.map(([label, value, copy]) => {
+            const feedback = copyNote?.key === label && (copyNote.ok ? t('detailCopied') : t('detailCopyError'));
+            return h('div', { key: label, className: 'simpfun-detail-row' },
+              h('dt', null, label), h('dd', null, displayValue(t, value)),
+              copy && value != null && value !== '' ? h('dd', null, h('button', {
+                type: 'button', className: 'simpfun-link', 'aria-label': (feedback || t('detailCopy')) + label,
+                onClick: event => onCopyRow(label, String(value), event.currentTarget),
+              }, icon(feedback && copyNote.ok ? 'check' : 'copy', 14),
+              h('span', { 'aria-live': 'polite' }, feedback || t('detailCopy')))) : null);
+          })),
+        );
+      }
+      return h(Modal, { label: instanceName, onClose }, body);
+    }
 
-      const backdrop = h('div', { className: 'simpfun-modal-backdrop', onClick: onClose },
-        h('div', {
-          className: 'simpfun-modal',
-          role: 'dialog',
-          'aria-modal': 'true',
-          'aria-labelledby': 'simpfun-detail-title',
-          onClick: event => event.stopPropagation(),
-        },
-        h('h4', { id: 'simpfun-detail-title', style: sectionTitleStyle }, instanceName),
-        view.phase === 'loading'
-          ? h('p', { style: msgStyle }, t('detailLoading'))
-          : view.phase === 'failed'
-            ? h('p', { style: msgStyle }, t('detailFailed') + '：' + detailFailureText(t, view.failure))
+    function gameText(game) {
+      return [game?.name, game?.kind, game?.version].filter(part => part != null && part !== '').join(' · ');
+    }
+
+    function startupPill(t, item) {
+      const status = String(item.status || '').toLowerCase();
+      const tone = ['online','running'].includes(status) ? 'running'
+        : ['starting','restart','stopping'].includes(status) ? 'pending' : 'idle';
+      return statusPill(startupStateText(t, item), tone);
+    }
+
+    function InstanceCard({ t, item, onDetail }) {
+      const name = item.name || item.id;
+      const game = gameText(item.detail?.game);
+      return h('article', { className: 'simpfun-card' },
+        h('div', { className: 'simpfun-card-top' },
+          h('span', { className: 'simpfun-server-icon' }, icon('server', 22)),
+          h('div', null, h('strong', null, name), h('p', { className: 'simpfun-muted' }, 'ID ' + item.id)),
+          startupPill(t, item)),
+        h('dl', { className: 'simpfun-spec' },
+          ...[['cpu','CPU', ' 核'], ['ram','内存',' GB'], ['disk','磁盘',' GB']].map(([key,label,unit]) =>
+            h('div', { key }, h('dt', null, icon(key, 15), label), h('dd', null, unitValue(t, item[key], unit))))),
+        h('div', { className: 'simpfun-row simpfun-card-foot' },
+          game ? h('span', { className: 'simpfun-muted' }, game) : null,
+          h('button', { type: 'button', className: 'simpfun-link simpfun-end', onClick: () => onDetail(item.id),
+            'aria-label': name + ' ' + t('detailEntry') }, t('detailEntry'), icon('right', 14))),
+      );
+    }
+
+    function InstancePanel({ t, data, busy, remaining, query, setQuery, filter, setFilter, sort, setSort, refresh, cancel, onDetail }) {
+      const result = data.instances;
+      const resolved = result?.ok ? result : result?.previous;
+      const all = resolved?.instances || [];
+      const term = query.trim().toLowerCase();
+      const states = new Set(all.map(item => startupStateText(t, item)));
+      if (filter) states.add(filter);
+      const list = all.filter(item => (!filter || startupStateText(t, item) === filter)
+        && (!term || String(item.name || '').toLowerCase().includes(term) || String(item.id).includes(term)));
+      list.sort((a, b) => sort === 'id'
+        ? String(a.id).localeCompare(String(b.id), 'zh-CN', { numeric: true })
+        : String(a.name || a.id).localeCompare(String(b.name || b.id), 'zh-CN'));
+      const failed = !busy && result && !result.ok;
+      const loggedOut = result?.reason === 'auth';
+      const updated = resolved ? overviewMessage(t, resolved) : null;
+      return h('div', { role: 'tabpanel', id: 'simpfun-panel-instances', 'aria-labelledby': 'simpfun-tab-instances',
+        className: 'simpfun-panel', tabIndex: 0 },
+        loggedOut ? null : h('div', { className: 'simpfun-row simpfun-toolbar' },
+          h('label', { className: 'simpfun-tool simpfun-search' }, icon('search', 17),
+            h('input', { type: 'search', value: query, placeholder: t('search'), 'aria-label': t('search'),
+              onChange: e => setQuery(e.target.value) })),
+          h('label', { className: 'simpfun-tool' }, icon('filter'),
+            h('select', { className: 'simpfun-select', value: filter, 'aria-label': t('filterState'),
+              onChange: e => setFilter(e.target.value) },
+            h('option', { value: '' }, t('filterState')),
+            ...[...states].map(state => h('option', { key: state, value: state }, state)))),
+          h('label', { className: 'simpfun-tool' }, icon('sort'),
+            h('select', { className: 'simpfun-select', value: sort, 'aria-label': t('sort'),
+              onChange: e => setSort(e.target.value) },
+            h('option', { value: 'name' }, t('sortName')), h('option', { value: 'id' }, t('sortId')))),
+          h('div', { className: 'simpfun-row simpfun-feedback' },
+            h('span', { role: 'status', className: 'simpfun-inline simpfun-muted' },
+              busy ? h('span', { className: 'simpfun-spinner' }) : updated ? icon('clock', 14) : null,
+              busy ? t('stateLoading') : updated),
+            busy ? h('button', { type: 'button', onClick: cancel }, t('cancelLogin'))
+              : h('button', { type: 'button', className: 'simpfun-primary simpfun-refresh',
+                disabled: remaining > 0, onClick: refresh }, icon('refresh'), remaining ? remaining + ' 秒' : t('refresh')))),
+        failed && !loggedOut ? h('p', { className: 'simpfun-message', role: 'status' },
+          overviewMessage(t, result), resolved ? ' 正在显示上次加载的数据。' : '') : null,
+        list.length ? h('div', { className: 'simpfun-grid' },
+          ...list.map(item => h(InstanceCard, { key: item.id, t, item, onDetail })))
+          : loggedOut || resolved && !busy ? h('div', { className: 'simpfun-empty', role: 'status' },
+            icon(all.length ? 'search' : 'server', 32),
+            loggedOut ? '登录后可查看实例状态和资源配置。' : all.length ? t('emptyInstances') : t('gInstEmpty'),
+            all.length ? h('button', { type: 'button', onClick: () => { setQuery(''); setFilter(''); } }, '清除筛选') : null)
             : null,
-        view.phase === 'ready' ? (() => {
-          const game = view.detail.game || {};
-          const traffic = view.detail.traffic || {};
-          const spec = view.detail.spec || {};
-          const ports = Array.isArray(view.detail.ports) ? view.detail.ports : [];
-          const access = view.detail.access;
-          const uuid = view.detail.uuid != null && view.detail.uuid !== '' ? String(view.detail.uuid) : null;
-          const accessIp = access && access.ip != null && access.ip !== '' ? String(access.ip) : null;
-          const accessPort = access && access.port != null && access.port !== '' ? String(access.port) : null;
-          const rows = [
-            [t('detailId'), displayValue(t, view.detail.id)],
-            [t('detailUuid'), displayValue(t, uuid), uuid],
-            [t('detailDisk'), '已使用 ' + formatBytes(t, view.detail.diskBytes)
-              + ' / 免费最大 ' + unitValue(t, spec.diskGb != null ? spec.diskGb : view.detail.diskTotal, 'GB')],
-            [t('detailTraffic'), '剩余 ' + formatBytes(t, traffic.remainBytes)
-              + ' / 每日免费 ' + unitValue(t, traffic.planGb, 'GB')],
-            [t('detailImage'), displayValue(t, game.name) + ' - ' + displayValue(t, game.kind) + ' - ' + displayValue(t, game.version)],
-            [t('detailPorts'), ports.length
-              ? ports.map(port => displayValue(t, port && typeof port === 'object' ? port.port : port)
-                + (port && port.isDefault === true ? t('detailPortDefault') : '')).join(' / ')
-              : displayValue(t, null)],
-            [t('detailAccess'), displayValue(t, accessIp), accessIp],
-            [t('detailAccessPort'), displayValue(t, accessPort), accessPort],
-          ];
-          return [
-            ...rows.map(([label, value, copyValue]) => h('p', { key: label, style: msgStyle },
-              label + '：' + value,
-              copyValue != null
-                ? h('button', {
-                  type: 'button',
-                  style: detailCopyButton,
-                  onClick: () => onCopyRow(label, copyValue),
-                }, copyNote && copyNote.key === label
-                  ? (copyNote.ok ? t('detailCopied') : t('detailCopyError'))
-                  : t('detailCopy'))
-                : null,
-            )),
-            h('div', { key: 'detail-spec', style: { display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 } },
-              h('p', { style: msgStyle }, t('detailKind')),
-              h('div', { className: 'simpfun-spec-card' },
-                h('p', { className: 'simpfun-spec-point' }, unitValue(t, spec.point, ' 积分/天')),
-                h('span', { className: 'simpfun-spec-badge' }, displayValue(t, spec.grade)),
-                h('div', { className: 'simpfun-spec-line' },
-                  h('span', null, 'CPU：' + unitValue(t, spec.cpu, '核')),
-                  h('span', null, '内存：' + unitValue(t, spec.ram, 'G')),
-                ),
-                h('div', { className: 'simpfun-spec-line' },
-                  h('span', null, '硬盘：' + unitValue(t, spec.diskGb, 'GB')),
-                  h('span', null, '流量：' + unitValue(t, spec.trafficGb, 'GB')),
-                ),
-              ),
-            ),
-          ];
-        })() : null,
-        h('div', { style: rowStyle },
-          h('button', { type: 'button', style: secondaryButton, onClick: onClose }, t('detailClose')),
-        ),
-        ),
-      );
-      return backdrop;
-    }
-
-    /** 实例面板：刷新/冷却/筛选/排序工具行 + 响应式卡片网格；卡片详情按钮经 onDetail 打开弹窗。 */
-    function InstancePanel({ t, data, busy, remaining, filter, setFilter, sort, setSort, refresh, cancel, onDetail }) {
-      const all = (data.instances?.ok ? data.instances : data.instances?.previous)?.instances || [];
-      const list = all.filter(item => !filter || startupStateText(t, item) === filter);
-      list.sort((a, b) => sort === 'expiry'
-        ? ((Date.parse(a.endtime) || Infinity) - (Date.parse(b.endtime) || Infinity))
-          || String(a.id).localeCompare(String(b.id))
-        : String(a.name || a.id).localeCompare(String(b.name || b.id)));
-      return h('div', {
-        role: 'tabpanel',
-        id: 'simpfun-panel-instances',
-        'aria-labelledby': 'simpfun-tab-instances',
-        className: 'simpfun-panel',
-        tabIndex: 0,
-      },
-      h('div', { className: 'simpfun-toolbar' },
-        h('button', {
-          type: 'button',
-          className: 'simpfun-refresh',
-          style: refreshButtonStyle,
-          disabled: busy || remaining > 0,
-          onClick: refresh,
-        }, t('refresh')),
-        busy ? h('button', { type: 'button', style: secondaryButton, onClick: cancel }, t('cancelLogin')) : null,
-        remaining ? h('p', { role: 'status', style: hintStyle }, t('cooldown') + ' ' + remaining + ' s') : null,
-        h('select', {
-          className: 'simpfun-select',
-          style: selectStyle,
-          value: filter,
-          'aria-label': t('filterState'),
-          onChange: e => setFilter(e.target.value),
-        }, h('option', { value: '' }, t('filterState')),
-          ...[...new Set(all.map(item => startupStateText(t, item)).filter(Boolean))].map(state => h('option', {
-            key: state,
-            value: state,
-          }, state))),
-        h('select', {
-          className: 'simpfun-select',
-          style: selectStyle,
-          value: sort,
-          'aria-label': t('sort'),
-          onChange: e => setSort(e.target.value),
-        }, h('option', { value: 'name' }, t('sortName')), h('option', { value: 'expiry' }, t('sortExpiry'))),
-      ),
-      h('div', { role: 'status', style: rowStyle },
-        busy && !(data.instances?.ok ? data.instances : data.instances?.previous)
-          ? h('div', { className: 'simpfun-spinner', style: { width: 14, height: 14, borderWidth: 2 }, 'aria-hidden': 'true' })
-          : null,
-        h('p', { style: hintStyle }, overviewMessage(t, data.instances)),
-      ),
-      data.instances && !list.length ? h('p', { style: hintStyle }, t('emptyInstances')) : null,
-      h('div', { className: 'simpfun-grid' },
-        ...list.map(item => h('article', { key: item.id, className: 'simpfun-card' },
-          h('strong', null, item.name || item.id),
-          h('p', { style: hintStyle }, 'ID ' + item.id + ' · ' + t('startupState') + '：' + startupStateText(t, item)),
-          h('p', { style: hintStyle }, 'CPU ' + displayValue(t, item.cpu) + ' 核 · 内存 ' + displayValue(t, item.ram)
-            + ' GB · 磁盘 ' + displayValue(t, item.disk) + ' GB'),
-          h('div', { style: rowStyle },
-            h('button', {
-              type: 'button',
-              style: secondaryButton,
-              onClick: () => onDetail?.(item.id),
-            }, t('detailEntry')),
-          ),
-        ))),
-      );
-    }
-
-    /** 文件传输面板：SFTP/传输相关配置字段平铺展示。 */
-    function TransferPanel({ t, configForms, op, setOp }) {
-      return h('div', {
-        role: 'tabpanel',
-        id: 'simpfun-panel-transfer',
-        'aria-labelledby': 'simpfun-tab-transfer',
-        className: 'simpfun-panel',
-        tabIndex: 0,
-      },
-      h(ConfigCard, { t, configForms, op, setOp, fields: TRANSFER_FIELD_DEFS }),
-      );
-    }
-
-    /** 设置面板：非传输类配置（账号卡常驻主页顶部，不在这里）。 */
-    function SettingsPanel({ t, configForms, op, setOp }) {
-      return h('div', {
-        role: 'tabpanel',
-        id: 'simpfun-panel-settings',
-        'aria-labelledby': 'simpfun-tab-settings',
-        className: 'simpfun-panel',
-        tabIndex: 0,
-      },
-      h(ConfigCard, { t, configForms, op, setOp, fields: SETTING_FIELD_DEFS }),
       );
     }
 
@@ -1614,14 +1593,14 @@ window.__ModuleLoader__.load({
     function DesktopHome({ t, configForms }) {
       const [data, setData] = useState({});
       const [busy, setBusy] = useState(false);
+      const [query, setQuery] = useState('');
+      const [visited, setVisited] = useState({});
       const [filter, setFilter] = useState('');
       const [sort, setSort] = useState('name');
       const [clock, setClock] = useState(Date.now());
       const [tab, setTab] = useState(TAB_INSTANCES);
       const [op, setOp] = useState(null);
       const [detailId, setDetailId] = useState(null);
-      // 首访引导：惰性初始化读 localStorage 标记（读取失败降级为每次显示）。
-      const [showOnboarding, setShowOnboarding] = useState(() => !readOnboarded());
       const sequence = useRef(0);
       const controllers = useRef(new Set());
       const locked = useRef(false);
@@ -1656,39 +1635,35 @@ window.__ModuleLoader__.load({
           controllers.current.delete(controller);
         }
       }
-      async function refresh() {
-        if (locked.current || Date.now() < until) return;
+      async function refresh(newSession = false) {
+        if (locked.current || (!newSession && Date.now() < until)) return;
         locked.current = true;
+        setClock(Date.now());
         setBusy(true);
         const serial = ++sequence.current;
         try {
           await Promise.all(['account', 'instances'].map(async kind => {
-          const result = await read(kind);
-          if (serial !== sequence.current) return;
-          if (result.reason === 'auth') {
-            sequence.current++;
-            locked.current = false;
-            setBusy(false);
-            setData({ account: result, instances: result });
-            return;
-          }
-          const resultIdentity = typeof result?.identity === 'string' ? result.identity : '';
-          const identityChanged = result.identityChanged === true;
-          if (resultIdentity && identityRef.current && resultIdentity !== identityRef.current && !identityChanged) return;
-          if (resultIdentity && (identityChanged || resultIdentity !== identityRef.current)) {
-            identityRef.current = resultIdentity;
-            setData({
-              [kind]: result,
-              [kind === 'account' ? 'instances' : 'account']: { ok: false, reason: 'cancelled', msg: '' },
+            const result = await read(kind);
+            if (serial !== sequence.current) return;
+            if (result.reason === 'auth') {
+              sequence.current++;
+              locked.current = false;
+              setBusy(false);
+              setData({ account: result, instances: result });
+              return;
+            }
+            const resultIdentity = typeof result?.identity === 'string' ? result.identity : '';
+            const identityChanged = result.identityChanged === true;
+            if (resultIdentity && identityRef.current && resultIdentity !== identityRef.current && !identityChanged) return;
+            // 同一账号的两个响应可能乱序到达，仅在实际换号时清空另一个响应。
+            const switched = resultIdentity && identityRef.current && resultIdentity !== identityRef.current;
+            if (resultIdentity) identityRef.current = resultIdentity;
+            if (switched) setDetailId(null);
+            setData(old => {
+              const current = switched ? {} : old;
+              return { ...current, [kind]: result.ok ? result
+                : { ...result, previous: current[kind]?.ok ? current[kind] : current[kind]?.previous } };
             });
-            return;
-          }
-          setData(old => ({
-            ...old,
-            [kind]: result.ok
-              ? result
-              : { ...result, previous: old[kind]?.ok ? old[kind] : old[kind]?.previous },
-          }));
           }));
         } catch {
           if (serial === sequence.current) setData(old => ({ ...old, instances: { ok: false, reason: 'network', previous: old.instances?.ok ? old.instances : old.instances?.previous } }));
@@ -1712,46 +1687,69 @@ window.__ModuleLoader__.load({
       const accountState = data.account;
       const accountResolved = accountState?.ok ? accountState : accountState?.previous;
       const account = accountResolved?.account;
-      const heroStatus = account ? null
-        : accountState && !accountState.ok ? overviewMessage(t, accountState) : t('stateLoading');
+      const heroStatus = accountState && !accountState.ok && !busy
+        ? overviewMessage(t, accountState) + (account ? ' 账号信息为上次加载的结果。' : '')
+        : account ? null : busy ? t('stateLoading') : t('reqFailed');
       const allInstances = (data.instances?.ok ? data.instances : data.instances?.previous)?.instances || [];
       const detailInstance = detailId != null
         ? allInstances.find(item => String(item.id) === String(detailId))
         : null;
       const detailName = detailInstance && detailInstance.name ? detailInstance.name : String(detailId);
       const tabs = [
-        { key: TAB_INSTANCES, label: t('tabInstances') },
-        { key: TAB_TRANSFER, label: t('tabTransfer') },
-        { key: TAB_SETTINGS, label: t('tabOther') },
+        { key: TAB_INSTANCES, label: t('tabInstances'), icon: 'server' },
+        { key: TAB_TRANSFER, label: t('tabTransfer'), icon: 'transfer' },
+        { key: TAB_SETTINGS, label: t('tabOther'), icon: 'settings' },
       ];
-      return h('section', { className: 'simpfun-page simpfun-home', style: { color: TOKEN.text } },
-        showOnboarding ? h(OnboardingCard, {
-          t,
-          onClose: () => { markOnboarded(); setShowOnboarding(false); },
-        }) : null,
-        h(AccountCard, { t, op, setOp, overviewAccount: account, overviewStatus: heroStatus,
-          onLoggedOut: () => {
-            // 先作废在途总览刷新（迟到的 valid 响应不得把刚清空的投影写回），再清投影。
-            cancel();
-            setData({ account: { ok: false, reason: 'auth' }, instances: { ok: false, reason: 'auth' } });
-          },
-          onLoginStateChange: (state) => { if (state === 'valid') void refresh(); } }),
-        h('div', { role: 'tablist', 'aria-label': t('overview'), className: 'simpfun-tabs' },
+      function selectTab(key) {
+        setTab(key);
+        setVisited(prev => ({ ...prev, [key]: true }));
+      }
+      function onTabKey(event) {
+        const index = tabs.findIndex(item => item.key === tab);
+        const next = { ArrowRight: (index + 1) % tabs.length, ArrowLeft: (index + tabs.length - 1) % tabs.length,
+          Home: 0, End: tabs.length - 1 }[event.key];
+        if (next == null) return;
+        event.preventDefault();
+        selectTab(tabs[next].key);
+        event.currentTarget.children[next].focus();
+      }
+      function onLoginStateChange(state) {
+        cancel();
+        identityRef.current = '';
+        setDetailId(null);
+        setFilter('');
+        setQuery('');
+        if (state === 'valid' || state === 'unknown') {
+          setData({});
+          void refresh(true);
+        } else {
+          setData({ account: { ok: false, reason: 'auth' }, instances: { ok: false, reason: 'auth' } });
+        }
+      }
+      return h('section', { className: 'simpfun-home' },
+        h(AccountCard, { t, op, setOp, overviewAccount: account, overviewStatus: heroStatus, onLoginStateChange }),
+        h('div', { role: 'tablist', 'aria-label': t('overview'), className: 'simpfun-tabs', onKeyDown: onTabKey },
           ...tabs.map(item => h('button', {
-            key: item.key,
-            type: 'button',
-            role: 'tab',
-            id: 'simpfun-tab-' + item.key,
-            'aria-selected': tab === item.key,
-            'aria-controls': 'simpfun-panel-' + item.key,
-            className: 'simpfun-tab' + (tab === item.key ? ' simpfun-tab-active' : ''),
-            onClick: () => setTab(item.key),
-          }, item.label)),
+            key: item.key, type: 'button', role: 'tab', id: 'simpfun-tab-' + item.key,
+            tabIndex: tab === item.key ? 0 : -1, 'aria-selected': tab === item.key,
+            'aria-controls': 'simpfun-panel-' + item.key, className: 'simpfun-tab', onClick: () => selectTab(item.key),
+          }, icon(item.icon, 18), item.label,
+          item.key === TAB_INSTANCES && (data.instances?.ok || data.instances?.previous)
+            ? h('span', { className: 'simpfun-count' }, allInstances.length) : null)),
         ),
         tab === TAB_INSTANCES ? h(InstancePanel, {
-          t, data, busy, remaining, filter, setFilter, sort, setSort, refresh, cancel, onDetail: setDetailId,
-        }) : tab === TAB_TRANSFER ? h(TransferPanel, { t, configForms, op, setOp })
-          : h(SettingsPanel, { t, configForms, op, setOp }),
+          t, data, busy, remaining, query, setQuery, filter, setFilter, sort, setSort, refresh: () => refresh(),
+          cancel: () => {
+            cancel();
+            setData(old => old.instances ? old : { ...old, instances: { ok: false, reason: 'cancelled' } });
+          }, onDetail: setDetailId,
+        }) : null,
+        // 首次打开时才订阅配置。切换标签时保留草稿，各页只保存自己的字段。
+        ...[TAB_TRANSFER,TAB_SETTINGS].map(key => visited[key] ? h('div', {
+          key, hidden: tab !== key, role: 'tabpanel', id: 'simpfun-panel-' + key,
+          'aria-labelledby': 'simpfun-tab-' + key, tabIndex: 0,
+        }, h(ConfigCard, { key: key === TAB_SETTINGS ? identityRef.current : key, t, configForms, op, setOp, visible: tab === key,
+          fields: key === TAB_TRANSFER ? TRANSFER_FIELD_DEFS : SETTING_FIELD_DEFS })) : null),
         detailId != null ? h(InstanceDetailModal, {
           key: 'detail:' + detailId,
           t,
@@ -1771,12 +1769,18 @@ window.__ModuleLoader__.load({
       const t = ctx.locale.bind(NS);
 
       function Page() {
-        return h('div', { style: { padding: 16, overflow: 'auto', height: '100%' } },
-          h(DesktopHome, { t, configForms: ctx.configForms }));
+        // 首访锁只覆盖插件插槽，不影响 DSH 的导航和对话。
+        const [showOnboarding, setShowOnboarding] = useState(() => !readOnboarded());
+        return h('div', { className: 'simpfun-page' },
+          showOnboarding ? h(OnboardingCard, {
+            t, onClose: () => { markOnboarded(); setShowOnboarding(false); },
+          }) : null,
+          h('div', { ref: element => { if (element) element.inert = showOnboarding; } },
+            h(DesktopHome, { t, configForms: ctx.configForms })));
       }
       ctx.slots.inject('sidebar.panellist', () => {
         const offMain = ctx.slots.register({ name: 'main', key: 'simpfun-agent', locale: NS }, Page);
-        const offRow = ctx.slots.register({ name: 'sidebar.panellist', id: 'simpfun-agent', order: 110, label: () => t('nav'), locale: NS }, () => h('span', null, 'S'));
+        const offRow = ctx.slots.register({ name: 'sidebar.panellist', id: 'simpfun-agent', order: 110, label: () => t('nav'), locale: NS }, () => icon('layers', 20));
         return () => { offRow?.(); offMain?.(); };
       });
     }

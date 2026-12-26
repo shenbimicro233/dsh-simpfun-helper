@@ -18,6 +18,22 @@
 
 本插件的全部 `simpfun_*` 工具仅在「简幻欢助手」Agent 预设中提供：其它 Agent 预设（及未选预设的会话）看不到也无法调用这些工具；请按上述步骤选择预设后使用。
 
+<details>
+<summary>本地开发与界面预览</summary>
+
+本项目使用 Node.js 24 和 pnpm 11.25.0。在仓库目录执行
+
+```sh
+pnpm install --frozen-lockfile
+pnpm preview
+```
+
+打开 [实例列表](http://127.0.0.1:4173/)、[首次使用](http://127.0.0.1:4173/?state=guest&onboard=1)、[未登录](http://127.0.0.1:4173/?state=guest) 或 [空列表](http://127.0.0.1:4173/?state=empty)。预览使用模拟账号，刷新即重置。请勿输入真实凭据。实际登录和操作实例需要在 DSH 中加载插件。
+
+`pnpm lint` 检查 JS 语法，`pnpm typecheck` 检查包声明和语言文件。`pnpm test:ui` 会启动临时预览并用本机 Chrome 测试，也可将环境变量 `PLAYWRIGHT_CHANNEL` 设为 `msedge` 使用 Edge。原有的 `pnpm test` 需要未随仓库分发的 `test/` 目录。
+
+</details>
+
 ## 注意
 
 为了您的账号安全，本插件不会涉及以下内容：
