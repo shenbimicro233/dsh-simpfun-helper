@@ -25,7 +25,7 @@ function walk(dir) {
 
 if (mode === 'syntax') {
   const files = ['index.js', 'client.js', 'preset-tools.js', ...walk(join(root, 'src')), ...walk(join(root, 'tools')),
-    ...walk(join(root, 'test')), ...walk(join(root, 'scripts'))];
+    ...(existsSync(join(root, 'test')) ? walk(join(root, 'test')) : []), ...walk(join(root, 'scripts'))];
   let failed = 0;
   for (const file of files) {
     const r = spawnSync(process.execPath, ['--check', file], { stdio: 'pipe' });
