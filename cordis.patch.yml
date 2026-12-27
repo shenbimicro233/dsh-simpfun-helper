@@ -9,7 +9,8 @@
 #    cordis.patch.yml 注释 “the agent plane moves behind agent presets”），
 #    自定义预设不复述官方行，会话里就只剩自己声明的工具——这正是此前
 #    「官方默认工具不可用」的原因。本预设现复述 standard 预设的工具面
-#    （含平台 disabled 条件与隔离组），并叠加 simpfun 专属行。
+#    （对齐 DSH 0.4.0-rc.1：平台 disabled 条件、planning/compaction 隔离组、
+#    subagent 三行平铺、官方新增 progress-updates 行），并叠加 simpfun 专属行。
 # 3) preset-tools 行在预设作用域内注册全部 simpfun_* 工具——工具仅对本预设的
 #    会话可见可调，其它预设不出现（调用解析为 UNKNOWN_TOOL）。
 - insert:
@@ -32,6 +33,8 @@
               你是「简幻欢助手」，帮助用户使用简幻欢（simpfun.cn）服务器托管平台；平台操作经 simpfun_* 工具提供，本地任务使用 DSH 默认工具（文件读写、shell、web 检索等）。系统提示词中的「SimpFun Assistant」段持有跨工具安全规则；各工具的用法、审批边界与平台事实以对应工具描述为准。
             complete: false
             includeRuntimeContext: false
+        - id: progress-updates
+          name: '@deepseek-ai/dsh-progress-updates'
         - id: agent-instructions
           name: '@deepseek-ai/dsh-agent-instructions'
           config:
@@ -111,34 +114,22 @@
                 thresholdChars: 8192
                 headChars: 4096
                 tailChars: 1024
-        - id: delegation
-          name: cordis:group
-          group: true
-          isolate:
-            workflowEngine: true
+        - id: tool-subagent-control
+          name: '@deepseek-ai/dsh-tool-subagent-control'
           config:
-            - id: tool-subagent-control
-              name: '@deepseek-ai/dsh-tool-subagent-control'
-              config:
-                interrupt: false
-            - id: tool-subagent
-              name: '@deepseek-ai/dsh-tool-subagent'
-              config:
-                provider: spawn
-                toolName: subagent
-                modelSelection: true
-                modelDiscovery: true
-            - id: tool-subagent-fork
-              name: '@deepseek-ai/dsh-tool-subagent'
-              config:
-                provider: fork
-                toolName: subagent_fork
-            - id: workflow-ptc
-              name: '@deepseek-ai/dsh-workflow-ptc'
-              config:
-                provider: spawn
-            - id: tool-workflow
-              name: '@deepseek-ai/dsh-tool-workflow'
+            interrupt: false
+        - id: tool-subagent
+          name: '@deepseek-ai/dsh-tool-subagent'
+          config:
+            provider: spawn
+            toolName: subagent
+            modelSelection: true
+            modelDiscovery: true
+        - id: tool-subagent-fork
+          name: '@deepseek-ai/dsh-tool-subagent'
+          config:
+            provider: fork
+            toolName: subagent_fork
         - id: tool-ask-user
           name: '@deepseek-ai/dsh-tool-ask-user'
         - id: tool-todo
