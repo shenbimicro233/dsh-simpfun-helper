@@ -209,17 +209,18 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
     return JSON.parse(raw);
   }
 
-  /** 实例列表进程内缓存（随本次 Host 激活存续；配置卡反复挂载不重复打接口）。 */
-  let instancesCache = { at: 0, payload: null };
+  /** 授权表单只复用当前账号的实例列表，避免切换账号后短暂显示旧实例。 */
+  let instancesCache = { identity: null, at: 0, payload: null };
 
   /** GET instances：登录态守卫 + /api/ins/list 最小投影（id/name/state；无凭据、无原始报文）。 */
   async function serveInstances() {
     const state = await authState(ctx);
-    if (state.state === 'absent' || state.state === 'invalid') {
+    if (state.state === 'absent' || state.state === 'invalid' || state.state === 'blocked') {
       return { ok: false, reason: 'auth' };
     }
     const now = Date.now();
-    if (instancesCache.payload && now - instancesCache.at < INSTANCES_TTL_MS) {
+    const identity = JSON.stringify([state.uid, state.username]);
+    if (instancesCache.identity === identity && instancesCache.payload && now - instancesCache.at < INSTANCES_TTL_MS) {
       return instancesCache.payload;
     }
     const api = deps && deps.api;
@@ -246,7 +247,7 @@ export function registerUiRoutes(ctx, config, deps, bridge) {
       });
     }
     const payload = { ok: true, instances, fetchedAt: new Date().toISOString() };
-    instancesCache = { at: now, payload };
+    instancesCache = { identity, at: now, payload };
     // 清理触发：独立拉取不截断的全量实例列表后清理失效授权（await 完成再把
     // pruned 计数并入本次响应；全量拉取失败不清理、不写字段）。缓存对象不携带
     // pruned，避免跨请求污染；清理写回幂等，两次触发零写。

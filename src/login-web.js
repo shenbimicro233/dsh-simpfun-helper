@@ -34,103 +34,187 @@ function renderPageHtml() {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>简幻欢账号登录</title>
 <style>
-  body { font-family: system-ui, "Microsoft YaHei", sans-serif; margin: 0; background: #f5f6f8; }
-  main { max-width: 420px; margin: 8vh auto; background: #fff; border-radius: 12px; padding: 28px; box-shadow: 0 4px 16px rgba(0,0,0,.08); }
-  h1 { font-size: 20px; margin: 0 0 12px; }
-  .muted { color: #888; font-size: 14px; min-height: 20px; }
-  label { display: block; margin: 14px 0 4px; font-size: 14px; color: #333; }
-  label.active { color: #0a6; font-weight: 600; }
-  input { display: block; width: 100%; box-sizing: border-box; padding: 8px 10px; margin-top: 4px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; }
-  .buttons { display: flex; gap: 12px; margin-top: 18px; }
-  button { flex: 1; padding: 9px 0; font-size: 15px; border: 0; border-radius: 6px; cursor: pointer; }
-  #submit-btn { background: #2b6cb0; color: #fff; }
-  #cancel-btn { background: #e2e8f0; color: #333; }
-  #status { margin-top: 16px; font-size: 13px; color: #444; }
-  #status p { margin: 4px 0; }
+  :root {
+    color-scheme: light dark;
+    --page: #f5f7fa; --panel: #fff; --line: #dce2ea; --control: #aeb9c8;
+    --text: #182333; --muted: #53647a; --accent: #2563eb; --tint: #eff5ff; --error: #b42318;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #10141b; --panel: #191f29; --line: #353f4e; --control: #637189;
+      --text: #f1f5fa; --muted: #b3c0d2; --accent: #8ab7ff; --tint: #22344e; --error: #ffa79d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    display: grid; place-items: center; min-height: 100vh; min-height: 100svh;
+    margin: 0; padding: 16px; background: var(--page); color: var(--text);
+    font: 15px/1.6 system-ui, "Microsoft YaHei", sans-serif; overflow-wrap: anywhere;
+  }
+  main {
+    width: min(100%, 420px); min-width: 0; padding: clamp(18px, 6vw, 32px);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    box-shadow: 0 8px 30px rgba(17, 31, 53, .06);
+  }
+  h1 { display: flex; gap: 12px; align-items: center; font-size: 21px; margin: 0; }
+  svg { flex: none; padding: 8px; border-radius: 10px; color: var(--accent); background: var(--tint); }
+  form, #status:not(:empty) { margin-top: 24px; }
+  .prompt { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; }
+  label { font-weight: 500; }
+  #step { color: var(--muted); font-size: 14px; white-space: nowrap; }
+  input, button {
+    min-width: 0; min-height: 44px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--panel); color: inherit; font: inherit;
+  }
+  input { width: 100%; font-size: 16px; padding: 9px 12px; margin-top: 8px; border-color: var(--control); }
+  input::placeholder { color: var(--muted); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .buttons { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; margin-top: 22px; }
+  button { cursor: pointer; padding: 8px; font-weight: 600; }
+  button:disabled { opacity: .65; cursor: wait; }
+  #submit-btn { background: #2563eb; color: #fff; border-color: transparent; }
+  #submit-btn:enabled:hover { background: #1d4ed8; }
+  #cancel-btn:enabled:hover { background: var(--tint); }
+  #status { color: var(--muted); }
+  #status p { margin: 0; }
+  #status p + p { margin-top: 8px; }
+  #error:not(:empty), #offline { margin-top: 12px; color: var(--error); font-size: 14px; }
 </style>
 </head>
 <body>
 <main>
-  <h1>简幻欢账号登录</h1>
-  <p id="prompt-line" class="muted">等待登录流程启动…</p>
-  <form id="login-form">
-    <label id="label-username" for="username">账号（用户名）
-      <input type="text" id="username" name="username" autocomplete="username">
-    </label>
-    <label id="label-passwd" for="passwd">密码
-      <input type="password" id="passwd" name="passwd" autocomplete="current-password">
-    </label>
+  <h1>
+    <svg aria-hidden="true" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+      <rect x="4" y="10" width="16" height="12" rx="3"/>
+      <path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/>
+    </svg>
+    简幻欢账号登录
+  </h1>
+  <form id="login-form" method="post" hidden>
+    <div class="prompt">
+      <label id="prompt-line" for="username"></label>
+      <span id="step"></span>
+    </div>
+    <input type="text" id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" aria-describedby="step" required disabled hidden>
+    <input type="password" id="passwd" name="passwd" autocomplete="current-password" aria-describedby="step" required disabled hidden>
     <div class="buttons">
-      <button type="submit" id="submit-btn">提交</button>
       <button type="button" id="cancel-btn">取消</button>
+      <button type="submit" id="submit-btn">下一步</button>
     </div>
   </form>
-  <div id="status" aria-live="polite"></div>
+  <div id="status" role="status">正在获取登录状态…</div>
+  <div id="error" role="alert"></div>
+  <div id="offline" role="status" hidden>连接中断，正在重试…</div>
 </main>
 <script>
 (function () {
   'use strict';
-  var lastSeq = 0;
-  var statusEl = document.getElementById('status');
-  var promptEl = document.getElementById('prompt-line');
-  var labelUsername = document.getElementById('label-username');
-  var labelPasswd = document.getElementById('label-passwd');
-  var usernameEl = document.getElementById('username');
-  var passwdEl = document.getElementById('passwd');
+  const form = document.getElementById('login-form');
+  const statusEl = document.getElementById('status');
+  const errorEl = document.getElementById('error');
+  const offline = document.getElementById('offline');
+  const promptEl = document.getElementById('prompt-line');
+  const step = document.getElementById('step');
+  const usernameEl = document.getElementById('username');
+  const passwdEl = document.getElementById('passwd');
+  const submit = document.getElementById('submit-btn');
+  const cancel = document.getElementById('cancel-btn');
+  let active = null;
+  let lastSeq = null;
+  let pollTimer;
+  let pollRequest;
 
-  function say(text) {
-    var line = document.createElement('p');
-    line.textContent = String(text);
-    statusEl.appendChild(line);
+  function reset(message) {
+    form.hidden = true;
+    active = null;
+    usernameEl.value = passwdEl.value = '';
+    usernameEl.disabled = passwdEl.disabled = true;
+    errorEl.textContent = '';
+    statusEl.textContent = message;
   }
 
   function render(state) {
+    // 通知列表跨登录保留。进入新步骤时忽略旧结果，避免同时显示成功和登录表单。
+    const first = lastSeq === null;
+    const notices = state.notices || [];
+    const fresh = first ? notices.slice(-1) : notices.filter(notice => notice.seq > lastSeq);
+    lastSeq = notices.length ? notices[notices.length - 1].seq : 0;
+    offline.hidden = true;
     if (state.prompt) {
-      promptEl.textContent = state.prompt.message || '请输入';
-      labelUsername.classList.toggle('active', state.prompt.kind !== 'secret');
-      labelPasswd.classList.toggle('active', state.prompt.kind === 'secret');
+      const secret = state.prompt.kind === 'secret';
+      const field = secret ? passwdEl : usernameEl;
+      if (active === field) return;
+      reset('');
+      active = field;
+      usernameEl.hidden = secret;
+      passwdEl.hidden = !secret;
+      active.disabled = false;
+      active.placeholder = state.prompt.placeholder || '';
+      promptEl.htmlFor = active.id;
+      promptEl.textContent = state.prompt.message || (secret ? '密码' : '用户名');
+      step.textContent = secret ? '2 / 2' : '1 / 2';
+      submit.textContent = secret ? '登录' : '下一步';
+      form.hidden = false;
+      active.focus();
+    } else if (fresh.length) {
+      reset('');
+      fresh.forEach(function (notice) {
+        const line = document.createElement('p');
+        line.textContent = notice.message;
+        statusEl.appendChild(line);
+      });
+    } else if (active || first) {
+      reset('请在 DSH 的简幻欢主页发起登录。');
     }
-    (state.notices || []).forEach(function (notice) {
-      if (notice.seq > lastSeq) {
-        lastSeq = notice.seq;
-        say(notice.message);
+  }
+
+  async function poll() {
+    const controller = new AbortController();
+    pollRequest = controller;
+    try {
+      const res = await fetch('${STATE_PATH}', { cache: 'no-store', signal: controller.signal });
+      if (!res.ok) throw new Error();
+      const state = await res.json();
+      if (!controller.signal.aborted) render(state);
+    } catch {
+      if (!controller.signal.aborted) offline.hidden = false;
+    } finally {
+      if (!controller.signal.aborted) pollTimer = setTimeout(poll, 800);
+    }
+  }
+
+  async function post(action) {
+    if (!active || active.disabled) return;
+    clearTimeout(pollTimer);
+    pollRequest.abort();
+    errorEl.textContent = '';
+    const body = new URLSearchParams();
+    body.set('action', action);
+    if (action === 'submit') body.set(active.name, active.value);
+    active.disabled = submit.disabled = cancel.disabled = true;
+    try {
+      const res = await fetch('${ROUTE_PATH}', { method: 'POST', body: body });
+      const data = await res.json();
+      if (data.cancelled) reset('已取消登录，可关闭本页。');
+      else if (data.ok) reset(active === passwdEl ? '正在验证账号…' : '正在获取登录状态…');
+      else errorEl.textContent = data.error || '请求失败，请重试';
+    } catch {
+      errorEl.textContent = '请求失败，请重试';
+    } finally {
+      submit.disabled = cancel.disabled = false;
+      if (active) {
+        active.disabled = false;
+        active.focus();
       }
-    });
+      poll();
+    }
   }
 
-  function poll() {
-    fetch('${STATE_PATH}', { cache: 'no-store' })
-      .then(function (res) { return res.json(); })
-      .then(render)
-      .catch(function () {});
-  }
-
-  function post(body) {
-    return fetch('${ROUTE_PATH}', { method: 'POST', body: body })
-      .then(function (res) { return res.json(); })
-      .then(function (data) {
-        if (data && data.error) say(data.error);
-        if (data && data.cancelled) say('已取消登录，可关闭本页');
-      })
-      .catch(function () { say('请求失败，请重试'); });
-  }
-
-  document.getElementById('login-form').addEventListener('submit', function (event) {
+  form.addEventListener('submit', function (event) {
     event.preventDefault();
-    var body = new URLSearchParams();
-    body.set('action', 'submit');
-    body.set('username', usernameEl.value);
-    body.set('passwd', passwdEl.value);
-    post(body);
+    post('submit');
   });
-
-  document.getElementById('cancel-btn').addEventListener('click', function () {
-    var body = new URLSearchParams();
-    body.set('action', 'cancel');
-    post(body);
-  });
-
-  setInterval(poll, 800);
+  cancel.addEventListener('click', function () { post('cancel'); });
   poll();
 })();
 </script>
