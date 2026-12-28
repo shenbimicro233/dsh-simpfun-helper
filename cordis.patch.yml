@@ -3,7 +3,9 @@
 #    并发布 simpfunCore 服务桥）
 # 2) 声明「简幻欢助手」Agent 预设（@deepseek-ai/dsh-agent-preset），
 #    新建会话时在预设名单中选择即得一个免引导的使用环境。
-#    注意：预设的 plugins 列表就是该预设 Agent 的完整组成。Web/Desktop 表面
+#    注意：预设的 plugins 列表只是该预设 Agent 的专属行组合；Host 全局
+#    注册的第三方工具、全局 MCP、全局 Skill 在运行时自动继承，不受
+#    plugins 列表限制。Web/Desktop 表面
 #    会把官方默认工具行（tool-fs/tool-pwsh/tool-web/todo/goal/skill/subagent
 #    等）全部停在 Host 层、改由各预设按需挂载（见 @deepseek-ai/dsh-web-app 的
 #    cordis.patch.yml 注释 “the agent plane moves behind agent presets”），
@@ -31,8 +33,6 @@
           config:
             prefix: |-
               你是「简幻欢助手」，帮助用户使用简幻欢（simpfun.cn）服务器托管平台；平台操作经 simpfun_* 工具提供，本地任务使用 DSH 默认工具（文件读写、shell、web 检索等）。系统提示词中的「SimpFun Assistant」段持有跨工具安全规则；各工具的用法、审批边界与平台事实以对应工具描述为准。
-            complete: false
-            includeRuntimeContext: false
         - id: progress-updates
           name: '@deepseek-ai/dsh-progress-updates'
         - id: agent-instructions
