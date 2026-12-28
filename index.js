@@ -16,6 +16,7 @@ import { reportFailure } from './src/error-boundaries.js';
 import { registerUiRoutes } from './src/ui-routes.js';
 import { registerValidator } from './src/validator.js';
 import { registerLogin } from './src/login-flow.js';
+import { disposeSftpPools } from './src/sftp-gateway.js';
 
 /**
  * 注入的 DSH 能力服务（内核职责所需；工具侧服务由预设入口声明）。
@@ -75,4 +76,9 @@ export function apply(ctx, config) {
    * 在预设作用域内注册全部 simpfun_* 工具。只读借用（冻结），随内核 fiber 卸载自动撤销。
    */
   ctx.provide('simpfunCore', Object.freeze({ config, deps, loginBridge }));
+
+  // SFTP 传输/连接池随内核 fiber 生命周期释放（幂等；预设工具执行时按需重建）。
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => disposeSftpPools(), 'simpfunAgent.sftp-pools');
+  }
 }

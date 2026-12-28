@@ -21,6 +21,7 @@ import { runSftpBatch } from './sftp-batch.js';
 import { assertInstanceId, checkLocalPath, sanitizeApprovalText } from './validate.js';
 import { permissionSourceText, resolveSandboxWritableRoots, resolveSimpfunPermissions } from './permissions.js';
 import { persistOperationGrant } from './permission-preferences.js';
+import { reportFailure } from './error-boundaries.js';
 import { acquireInstanceLock, createTransferPool } from './transfer-pool.js';
 import { createSftpConnectionPool } from './connection-pool.js';
 import { probeJobs, startSftpBackgroundJob } from './sftp-jobs.js';
@@ -51,6 +52,27 @@ function resolveConnectionPool(deps) {
   if (injected) return injected;
   if (!sharedConnectionPool) sharedConnectionPool = createSftpConnectionPool();
   return sharedConnectionPool;
+}
+
+/** 测试与诊断读取：当前模块级 SFTP 池单例（未创建时为 null）。 */
+export function getSftpPools() {
+  return { transfer: sharedTransferPool, connection: sharedConnectionPool };
+}
+
+/** 释放模块级 SFTP 池单例（幂等，可重入）：置空引用并关闭连接池空闲连接，下次执行按需重建；返回是否执行了释放，dispose 异常经 reportFailure 报告不逃逸。 */
+export function disposeSftpPools() {
+  const connectionPool = sharedConnectionPool;
+  const transferPool = sharedTransferPool;
+  sharedTransferPool = null;
+  sharedConnectionPool = null;
+  if (!connectionPool && !transferPool) return false;
+  try {
+    if (connectionPool) connectionPool.dispose();
+  } catch (error) {
+    reportFailure(error, { operation: 'sftp-pools-dispose', domain: 'sftp' });
+    return false;
+  }
+  return true;
 }
 
 /** 每次请求前读取并发上限快照，配置不可读时沿用当前上限。 */
